@@ -11,7 +11,7 @@ class ResumeRAG:
     """Универсальный RAG-поисковик: принимает любое PDF-резюме и ищет опыт под вакансию."""
 
     def __init__(self, embedding_model: str = "intfloat/multilingual-e5-small"):
-        # Загружаем легкую мультиязычную модель эмбеддингов (работает на CPU ноутбука)
+        # Загружаем легкую мультиязычную модель эмбеддингов (работает на CPU)
         self.embeddings = HuggingFaceEmbeddings(
             model_name=embedding_model,
             model_kwargs={"device": "cpu"},

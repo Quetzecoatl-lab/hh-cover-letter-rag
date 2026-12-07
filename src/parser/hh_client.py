@@ -47,12 +47,23 @@ class HHPlaywrightScraper:
                     urls.append(full_url)
         return urls
 
+
     async def search_and_collect_urls(self, page: Page, query: str, pages: int = 2) -> List[str]:
         """Вводит запрос в поисковую строку HH как пользователь и листает страницы."""
         await page.goto(self.BASE_DOMAIN, wait_until="domcontentloaded")
         await asyncio.sleep(2)
 
+        # Проверяем, залогинен ли пользователь
+        profile_locator = page.locator('[data-qa="mainmenu_applicantProfile"], [data-qa="mainmenu_myResumes"], a[href*="/applicant/resumes"]').first
+        if await profile_locator.count() == 0:
+            await page.goto(f"{self.BASE_DOMAIN}/account/login", wait_until="domcontentloaded")
+            # Ждем до 5 минут (300 000 мс) прямо в браузере, пока пользователь не войдет в аккаунт
+            await profile_locator.wait_for(state="attached", timeout=300000)
+            await page.goto(self.BASE_DOMAIN, wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+
         search_input = page.locator('input[data-qa="search-input"], input#a11y-search-input').first
+
         try:
             await search_input.wait_for(state="visible", timeout=10000)
         except Exception:
