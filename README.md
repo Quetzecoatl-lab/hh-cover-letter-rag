@@ -21,8 +21,8 @@ End-to-end система для автоматического сбора ва�
    - Базовая модель: `Qwen/Qwen2.5-7B-Instruct` в 4-битном квантовании **NF4** (`bitsandbytes`, `bfloat16`).
    - LoRA-адаптеры (`r=16`, `lora_alpha=32`, `dropout=0.05`) на все линейные проекции Attention и MLP (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`).
    - Обучено локально на **NVIDIA RTX 3080 Ti (12 GB VRAM)** за 76 секунд:
-     - `Eval Loss`: `1.645` -> **`1.179`**
-     - `Eval Token Accuracy`: `64.4%` -> **`73.3%`**
+     - `Eval Loss`: `1.645` -> **`1.179`** -> **`1.108`**
+     - `Eval Token Accuracy`: `64.4%` -> **`73.3%`** -> **`73.7%`**
 
 5. **Инференс и CRM-интеграция (`src/pipeline/generator.py`, `src/integrations/lark_client.py`)**
    - Генерация письма на базе Топ-3 релевантных чанков из резюме.
