@@ -74,3 +74,18 @@ if __name__ == "__main__":
             matches = rag.retrieve_relevant_experience(vac, top_k=2)
             for idx, m in enumerate(matches, 1):
                 print(f"[{idx}] {m}\n")
+if __name__ == "__main__":
+    sample_pdf = Path("data/resume/test_resume.pdf")
+    rag = ResumeRAG()
+    num_chunks = rag.load_pdf_resume(sample_pdf)
+    print(f"Резюме проиндексировано! Нарезано фрагментов: {num_chunks}\n")
+
+    test_vacancies = [
+        "Python Backend разработчик для оптимизации тяжелых SQL-запросов и рефакторинга.",
+        "AI/ML инженер для построения RAG-пайплайнов на LangChain и дообучения Qwen методом QLoRA.",
+    ]
+
+    for vac in test_vacancies:
+        print(f"=== Вакансия: {vac} ===")
+        for idx, match in enumerate(rag.retrieve_relevant_experience(vac, top_k=2), 1):
+            print(f"[{idx}] {match}\n")

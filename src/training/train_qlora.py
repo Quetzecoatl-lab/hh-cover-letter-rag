@@ -23,9 +23,10 @@ def format_chat_example(example: dict, tokenizer) -> dict:
     return {"text": text}
 
 def main():
-    train_path = Path("data/processed/train.jsonl")
-    val_path = Path("data/processed/val.jsonl")
-
+    # train_path = Path("data/processed/train.jsonl") старые данные
+    # val_path = Path("data/processed/val.jsonl")
+    train_path = Path("data/dataset/train.jsonl")
+    val_path = Path("data/dataset/val.jsonl")
     if not train_path.exists():
         raise FileNotFoundError(f"Не найден файл датасета: {train_path.resolve()}")
 
@@ -64,19 +65,22 @@ def main():
     dataset = dataset.map(lambda ex: format_chat_example(ex, tokenizer))
 
     training_args = SFTConfig(
+        
         output_dir=OUTPUT_DIR,
-        num_train_epochs=4,
-        per_device_train_batch_size=2,
-        gradient_accumulation_steps=4,  # Эффективный batch_size = 8
+        num_train_epochs=3,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=8,  
         learning_rate=2e-4,
         lr_scheduler_type="cosine",
-        warmup_steps=2,
-        logging_steps=2,
+        warmup_steps=10,
+        logging_steps=5,
         eval_strategy="epoch",
         save_strategy="epoch",
+        load_best_model_at_end=True, 
         bf16=True,
+        metric_for_best_model="eval_loss",
         gradient_checkpointing=True,
-        max_length=1536,
+        max_length=1024,
         dataset_text_field="text",
         report_to="none",
     )
