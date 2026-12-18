@@ -8,6 +8,11 @@ from src.integrations.lark_client import LarkBaseClient
 
 BASE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
 LORA_DIR = "models/qwen-cover-letter-lora"
+SYSTEM_PROMPT = (
+    "Напиши строго на русском языке короткое сопроводительное письмо для CEO (3–4 предложения, одним абзацем, без списков, без заголовков и без плейсхолдеров вроде [Имя CEO]). "
+    "Опирайся только на реальный опыт из профиля кандидата и завершай призывом на 15-минутный звонок."
+)
+
 
 class CoverLetterGenerator:
     """Единый конвейер: RAG по PDF-резюме -> QLoRA Qwen-2.5-7B -> запись в CRM Lark Base."""
@@ -19,6 +24,11 @@ class CoverLetterGenerator:
 
         print("2. Загрузка Qwen-2.5-7B + обученного LoRA-адаптера на GPU...")
         self.tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
+        # Левый паддинг обязателен для быстрой батчевой генерации
+        self.tokenizer.padding_side = "left"
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -30,13 +40,14 @@ class CoverLetterGenerator:
             quantization_config=bnb_config,
             device_map="auto",
             dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
             use_kernels=False,
         )
         self.model = PeftModel.from_pretrained(base_model, LORA_DIR)
         self.model.eval()
         self.lark = LarkBaseClient()
 
-    def process_vacancy(self, title: str, company: str, url: str, skills: list[str], description: str, sync_to_lark: bool = True) -> str:
+    def _build_prompt(self, title: str, company: str, skills: list[str], description: str) -> str:
         query_text = f"{title}. Навыки: {', '.join(skills)}. {description[:600]}"
         matched_chunks = self.rag.retrieve_relevant_experience(query_text, top_k=3)
         profile_context = "\n---\n".join(matched_chunks)
@@ -45,52 +56,62 @@ class CoverLetterGenerator:
             f"Профиль кандидата:\n{profile_context}\n\n"
             f"Вакансия: {title} ({company})\n"
             f"Ключевые навыки: {', '.join(skills)}\n"
-            f"Описание: {description[:1500]}"
+            f"Описание: {description[:1400]}"
         )
-
         messages = [
-            {
-                "role": "system",
-                "content": (
-                    "Напиши строго на русском языке короткое сопроводительное письмо для CEO (3–4 предложения, одним абзацем, без списков, без заголовков и без плейсхолдеров вроде [Имя CEO]). "
-                    "Опирайся только на реальный опыт из профиля кандидата и завершай призывом на 15-минутный звонок."
-                ),
-            },
+            {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ]
+        return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
-        prompt_text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = self.tokenizer(prompt_text, return_tensors="pt").to(self.model.device)
+    def process_vacancy(self, title: str, company: str, url: str, skills: list[str], description: str, sync_to_lark: bool = True) -> str:
+        """Одиночная генерация (оставлена для обратной совместимости)."""
+        results = self.process_vacancies_batch(
+            [{"title": title, "company": company, "url": url, "key_skills": skills, "description": description}],
+            sync_to_lark=sync_to_lark,
+        )
+        return results[0]
+
+    def process_vacancies_batch(self, vacancies_batch: list[dict], sync_to_lark: bool = True) -> list[str]:
+        """Ускоренная генерация сразу для пачки вакансий за один прогон GPU."""
+        if not vacancies_batch:
+            return []
+
+        prompts = [
+            self._build_prompt(
+                v["title"],
+                v["company"],
+                v.get("key_skills", []),
+                v.get("description", ""),
+            )
+            for v in vacancies_batch
+        ]
+
+        inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.model.device)
+        input_length = inputs["input_ids"].shape[1]
 
         with torch.no_grad():
-         outputs = self.model.generate(
-             **inputs,
-             max_new_tokens=500,
-             temperature=0.2,
-             top_p=0.85,
-             repetition_penalty=1.1,
-             do_sample=True,
-             pad_token_id=self.tokenizer.eos_token_id,
-         )
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=220,
+                repetition_penalty=1.1,
+                do_sample=False,
+                pad_token_id=self.tokenizer.pad_token_id,
+            )
 
-        generated_tokens = outputs[0][inputs["input_ids"].shape[1]:]
-        letter = self.tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
+        letters = []
+        for idx, vac in enumerate(vacancies_batch):
+            generated_tokens = outputs[idx][input_length:]
+            letter = self.tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
+            letters.append(letter)
 
-        if sync_to_lark:
-            lark_res = self.lark.add_vacancy_record(title, company, url, skills, letter)
-            print(f"Статус записи в Lark Base: {lark_res.get('msg')}")
+            if sync_to_lark:
+                self.lark.add_vacancy_record(
+                    vac["title"],
+                    vac["company"],
+                    vac["url"],
+                    vac.get("key_skills", []),
+                    letter,
+                )
 
-        return letter
-
-if __name__ == "__main__":
-    gen = CoverLetterGenerator(resume_pdf=Path("data/resume/test_resume.pdf"))
-    letter = gen.process_vacancy(
-        title="Senior Python / AI Engineer (RAG & LLM)",
-        company="TechAI Lab",
-        url="https://hh.ru",
-        skills=["Python", "LangChain", "QLoRA", "FastAPI", "Qdrant"],
-        description="Ищем инженера для разработки RAG-пайплайнов, интеграции векторных баз данных и дообучения открытых LLM под бизнес-задачи.",
-        sync_to_lark=True,
-    )
-    print("\n=== Сгенерированное письмо ===\n")
-    print(letter)
+        return letters

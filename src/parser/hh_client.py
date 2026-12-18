@@ -1,11 +1,12 @@
 import asyncio
 import json
+import random
 import re
 from pathlib import Path
-from typing import List, Dict, Any
-from urllib.parse import urljoin
-from bs4 import BeautifulSoup
-from playwright.async_api import async_playwright, Page
+from typing import Any, Dict, List
+from urllib.parse import quote_plus, urljoin
+
+from playwright.async_api import BrowserContext, Page, Route, async_playwright
 from pydantic import BaseModel, Field
 
 
@@ -23,192 +24,298 @@ class VacancySchema(BaseModel):
 class HHPlaywrightScraper:
     BASE_DOMAIN = "https://hh.ru"
 
-    async def scroll_page(self, page: Page, steps: int = 5):
-        """Плавная прокрутка страницы вниз для подгрузки карточек."""
-        for _ in range(steps):
-            await page.evaluate("window.scrollBy(0, 1000)")
-            await asyncio.sleep(0.5)
+    def __init__(self, concurrency: int = 3, block_resources: bool = True):
+        self.concurrency = concurrency
+        self.block_resources = block_resources
+        self._no_captcha_event = asyncio.Event()
+        self._no_captcha_event.set()
+        self._captcha_lock = asyncio.Lock()
+
+    async def _setup_context_routing(self, context: BrowserContext) -> None:
+        """Блокирует только тяжёлое медиа и шрифты, оставляя картинки и стили для капчи."""
+        if not self.block_resources:
+            return
+
+        async def _route_handler(route: Route) -> None:
+            if route.request.resource_type in {"media", "font"}:
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await context.route("**/*", _route_handler)
+
+    async def _has_captcha(self, page: Page) -> bool:
+        """Проверяет, показала ли страница капчу HH или Yandex SmartCaptcha."""
+        try:
+            return await page.evaluate(
+                """() => {
+                    const selectors = [
+                        'form[action*="captcha"]',
+                        '.hh-captcha',
+                        '.smart-captcha',
+                        'iframe[src*="smartcaptcha"]',
+                        'input[name="captcha"]',
+                        '[data-qa="captcha"]'
+                    ];
+                    if (selectors.some(sel => document.querySelector(sel))) {
+                        return true;
+                    }
+                    const text = (document.body?.innerText || '').toLowerCase();
+                    return (
+                        text.includes('подтвердите, что вы не робот') ||
+                        text.includes('символы с картинки') ||
+                        text.includes('подозрительная активность')
+                    );
+                }"""
+            )
+        except Exception:
+            return False
+
+    async def _wait_if_captcha(self, page: Page, status_callback=None) -> bool:
+        """Ставит все потоки на паузу, выводит вкладку с капчей вперёд и ждёт решения."""
+        if not await self._has_captcha(page):
+            return False
+
+        async with self._captcha_lock:
+            # Если другой поток только что решил капчу — возвращаем True, чтобы эта вкладка перезагрузилась
+            if not await self._has_captcha(page):
+                return True
+
+            self._no_captcha_event.clear()
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+
+            msg = "🛑 Обнаружена капча! Введите её в открытом окне браузера..."
+            print(f"\n{msg}")
+            if status_callback:
+                status_callback(msg)
+
+            while await self._has_captcha(page):
+                await asyncio.sleep(1.0)
+
+            await asyncio.sleep(1.5)
+            self._no_captcha_event.set()
+
+            ok_msg = "✅ Капча пройдена, перезагружаю вкладки..."
+            print(f"{ok_msg}\n")
+            if status_callback:
+                status_callback(ok_msg)
+
+        return True
+
+    async def _ensure_logged_in(self, page: Page, status_callback=None) -> None:
+        """Проверяет авторизацию в профиле; если её нет — ждёт ручного входа."""
+        await page.goto(self.BASE_DOMAIN, wait_until="domcontentloaded")
+        await self._wait_if_captcha(page, status_callback)
+
+        profile_locator = page.locator(
+            '[data-qa="mainmenu_applicantProfile"], '
+            '[data-qa="mainmenu_myResumes"], '
+            'a[href*="/applicant/resumes"]'
+        ).first
+
+        if await profile_locator.count() == 0:
+            msg = "🔑 Требуется авторизация на HH.ru. Войдите в аккаунт в браузере..."
+            print(f"\n{msg}")
+            if status_callback:
+                status_callback(msg)
+
+            await page.goto(f"{self.BASE_DOMAIN}/account/login", wait_until="domcontentloaded")
+            await self._wait_if_captcha(page, status_callback)
+            await profile_locator.wait_for(state="attached", timeout=300000)
+            print("[✓] Авторизация выполнена.")
 
     async def extract_links_from_serp(self, page: Page) -> List[str]:
-        """Собирает ссылки на вакансии из текущей страницы поисковой выдачи."""
-        await self.scroll_page(page, steps=5)
+        """Мгновенно собирает ссылки на вакансии из DOM текущей страницы выдачи."""
+        await page.wait_for_selector(
+            'a[data-qa="serp-item__title"], a[href*="/vacancy/"]',
+            timeout=10000,
+        )
         raw_hrefs = await page.eval_on_selector_all(
             'a[data-qa="serp-item__title"], a[href*="/vacancy/"]',
-            "els => els.map(e => e.getAttribute('href'))"
+            "els => els.map(e => e.getAttribute('href'))",
         )
-        urls = []
+        urls: List[str] = []
+        seen = set()
         for href in raw_hrefs:
             if not href:
                 continue
             clean_href = href.split("?")[0]
             if re.search(r"/vacancy/\d+$", clean_href):
                 full_url = urljoin(self.BASE_DOMAIN, clean_href)
-                if full_url not in urls:
+                if full_url not in seen:
+                    seen.add(full_url)
                     urls.append(full_url)
         return urls
 
-
-    async def search_and_collect_urls(self, page: Page, query: str, pages: int = 2) -> List[str]:
-        """Вводит запрос в поисковую строку HH как пользователь и листает страницы."""
-        await page.goto(self.BASE_DOMAIN, wait_until="domcontentloaded")
-        await asyncio.sleep(2)
-
-        # Проверяем, залогинен ли пользователь
-        profile_locator = page.locator('[data-qa="mainmenu_applicantProfile"], [data-qa="mainmenu_myResumes"], a[href*="/applicant/resumes"]').first
-        if await profile_locator.count() == 0:
-            await page.goto(f"{self.BASE_DOMAIN}/account/login", wait_until="domcontentloaded")
-            # Ждем до 5 минут (300 000 мс) прямо в браузере, пока пользователь не войдет в аккаунт
-            await profile_locator.wait_for(state="attached", timeout=300000)
-            await page.goto(self.BASE_DOMAIN, wait_until="domcontentloaded")
-            await asyncio.sleep(2)
-
-        search_input = page.locator('input[data-qa="search-input"], input#a11y-search-input').first
-
-        try:
-            await search_input.wait_for(state="visible", timeout=10000)
-        except Exception:
-            print("\n[!] Не видно строку поиска (пройдите проверку/капчу или залогиньтесь в открытом окне браузера)...")
-            await search_input.wait_for(state="visible", timeout=120000)
-
-        await search_input.fill("")
-        await search_input.type(query, delay=80)
-        await page.keyboard.press("Enter")
-
-        try:
-            await page.wait_for_url("**/search/vacancy**", timeout=15000)
-        except Exception:
-            print(f"[Warning] Не удалось перейти в поиск по запросу '{query}'. Текущий URL: {page.url}")
-            return []
-
-        await asyncio.sleep(2)
-        collected_urls = []
+    async def search_and_collect_urls(
+        self, page: Page, query: str, pages: int = 5, status_callback=None
+    ) -> List[str]:
+        encoded_query = quote_plus(query)
+        collected_urls: List[str] = []
+        seen = set()
 
         for p in range(pages):
-            page_urls = await self.extract_links_from_serp(page)
-            for u in page_urls:
-                if u not in collected_urls:
-                    collected_urls.append(u)
+            if status_callback:
+                status_callback(f"🔎 «{query}»: страница {p + 1}/{pages} (найдено: {len(collected_urls)})")
 
-            if p < pages - 1:
-                next_btn = page.locator('a[data-qa="pager-next"]').first
-                if await next_btn.count() > 0:
-                    await next_btn.click()
-                    await asyncio.sleep(2.5)
-                else:
+            search_url = f"{self.BASE_DOMAIN}/search/vacancy?text={encoded_query}&page={p}"
+            page_urls: List[str] = []
+
+            for attempt in range(4):
+                await self._no_captcha_event.wait()
+                try:
+                    await page.goto(search_url, wait_until="domcontentloaded", timeout=15000)
+                    if await self._wait_if_captcha(page, status_callback):
+                        continue
+                    page_urls = await self.extract_links_from_serp(page)
                     break
+                except Exception as e:
+                    if await self._wait_if_captcha(page, status_callback):
+                        continue
+                    print(f"[Warning] Ошибка на странице {p + 1} по запросу '{query}': {e}")
+                    break
+
+            if not page_urls:
+                break
+
+            new_count = 0
+            for u in page_urls:
+                if u not in seen:
+                    seen.add(u)
+                    collected_urls.append(u)
+                    new_count += 1
+
+            if new_count == 0:
+                break
+
+            await asyncio.sleep(random.uniform(0.25, 0.5))
 
         return collected_urls
 
-
-
-
     async def is_already_applied(self, page: Page) -> bool:
-        """Проверяет, есть ли уже отклик на вакансию (строго по кнопкам в шапке вакансии)."""
-        # 1. Если в шапке или внизу вакансии есть активная кнопка «Откликнуться» — отклика точно ещё не было
-        apply_btn = page.locator('[data-qa="vacancy-response-link-top"], [data-qa="vacancy-response-link-bottom"]').first
-        if await apply_btn.count() > 0 and await apply_btn.is_visible():
-            btn_text = (await apply_btn.inner_text()).strip().lower()
-            if "откликнуться" in btn_text:
-                return False
-
-        # 2. Проверяем плашку «Вы откликнулись» или кнопку перехода в чат отклика
-        responded_badge = page.locator(
-            '[data-qa="vacancy-response-link-top-responded"], '
-            '[data-qa="vacancy-response-link-view-topic"], '
-            '[data-qa="vacancy-response-link-view-topic-top"]'
-        ).first
-        if await responded_badge.count() > 0 and await responded_badge.is_visible():
-            return True
-
-        return False    
-    # async def is_already_applied(self, page: Page) -> bool:
-    #     """Проверяет по DOM страницы, откликался ли уже пользователь на эту вакансию."""
-    #     # 1. На HH после отклика вместо кнопки отклика появляется кнопка перехода в чат ("Вы откликнулись")
-    #     already_applied_locator = page.locator(
-    #         '[data-qa="vacancy-response-link-view-topic"], '
-    #         '[data-qa="vacancy-response-link-view-topic-top"], '
-    #         'a[href*="/applicant/negotiations"]'
-    #     ).first
-    #     if await already_applied_locator.count() > 0:
-    #         return True
-
-    #     # 2. Проверяем наличие активной кнопки отклика и её состояние
-    #     apply_btn = page.locator(
-    #         '[data-qa="vacancy-response-link-top"], [data-qa="vacancy-response-link-bottom"]'
-    #     ).first
-
-    #     if await apply_btn.count() == 0:
-    #         # Активной кнопки отклика нет (вакансия в архиве или уже есть отклик)
-    #         return True
-
-        # 3. Проверяем, не заблокирована ли сама кнопка (disabled / aria-disabled) и её текст
-        is_disabled = await apply_btn.get_attribute("disabled") is not None or (
-            await apply_btn.get_attribute("aria-disabled") == "true"
+        """Проверяет по DOM страницы, откликался ли уже пользователь на эту вакансию."""
+        return await page.evaluate(
+            """() => {
+                const applyBtn = document.querySelector(
+                    '[data-qa="vacancy-response-link-top"], [data-qa="vacancy-response-link-bottom"]'
+                );
+                if (applyBtn) {
+                    const text = (applyBtn.innerText || '').trim().toLowerCase();
+                    const isDisabled = applyBtn.hasAttribute('disabled') || applyBtn.getAttribute('aria-disabled') === 'true';
+                    if (!isDisabled && text.includes('откликнуться')) {
+                        return false;
+                    }
+                    if (isDisabled || text.includes('откликнулись') || text.includes('доставлено')) {
+                        return true;
+                    }
+                }
+                const respondedBadge = document.querySelector(
+                    '[data-qa="vacancy-response-link-top-responded"], ' +
+                    '[data-qa="vacancy-response-link-view-topic"], ' +
+                    '[data-qa="vacancy-response-link-view-topic-top"]'
+                );
+                return Boolean(respondedBadge);
+            }"""
         )
-        btn_text = (await apply_btn.inner_text()).strip().lower()
-        if is_disabled or "откликнулись" in btn_text or "доставлено" in btn_text:
-            return True
 
-        return False
-    
-    async def parse_vacancy(self, page: Page, url: str, query: str) -> Dict[str, Any] | None:
-        try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            await page.wait_for_selector('[data-qa="vacancy-title"], h1', timeout=10000)
+    async def parse_vacancy(
+        self,
+        context: BrowserContext,
+        url: str,
+        query: str,
+        semaphore: asyncio.Semaphore,
+        status_callback=None,
+    ) -> Dict[str, Any] | None:
+        """Открывает вакансию в отдельной вкладке под семафором, при капче ждёт и перезагружает URL."""
+        await self._no_captcha_event.wait()
+        async with semaphore:
+            await self._no_captcha_event.wait()
+            page = await context.new_page()
+            try:
+                for attempt in range(4):
+                    await self._no_captcha_event.wait()
+                    try:
+                        await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                        if await self._wait_if_captcha(page, status_callback):
+                            continue
+                        await page.wait_for_selector('[data-qa="vacancy-title"], h1', timeout=7000)
+                        break
+                    except Exception:
+                        if await self._wait_if_captcha(page, status_callback) or not self._no_captcha_event.is_set():
+                            await self._no_captcha_event.wait()
+                            continue
+                        if attempt == 3:
+                            return None
+                        await asyncio.sleep(0.5)
+                else:
+                    return None
 
-            await asyncio.sleep(0.7)
+                if await self.is_already_applied(page):
+                    print(f"⏭️ Пропуск (уже есть отклик): {url}")
+                    return None
 
-                # Пропускаем вакансию, если отклик уже был отправлен ранее
-            if await self.is_already_applied(page):
-                print(f"⏭️ Пропуск (уже есть отклик): {url}")
+                raw_data = await page.evaluate(
+                    """() => {
+                        const getText = (sel) => {
+                            const el = document.querySelector(sel);
+                            return el ? el.innerText.trim() : '';
+                        };
+                        const title = getText('[data-qa="vacancy-title"]') || getText('h1');
+                        const company = getText('[data-qa="vacancy-company-name"]') || 'Не указана';
+                        const experience = getText('[data-qa="vacancy-experience"]') || 'Не указан';
+                        const description = getText('[data-qa="vacancy-description"]');
+
+                        let skillNodes = document.querySelectorAll('[data-qa="skills-element"]');
+                        if (!skillNodes.length) {
+                            skillNodes = document.querySelectorAll('[data-qa="bloko-tag__text"]');
+                        }
+                        const skills = Array.from(skillNodes)
+                            .map(el => el.innerText.trim())
+                            .filter(Boolean);
+
+                        return { title, company, experience, description, skills };
+                    }"""
+                )
+
+                description = re.sub(r"\s+", " ", raw_data["description"]).strip()
+                if not raw_data["title"] or len(description) < 150:
+                    return None
+
+                id_match = re.search(r"/vacancy/(\d+)", url)
+                vac_id = id_match.group(1) if id_match else url
+
+                vacancy = VacancySchema(
+                    id=vac_id,
+                    search_query=query,
+                    title=raw_data["title"],
+                    company=raw_data["company"],
+                    url=url,
+                    description=description[:3500],
+                    key_skills=list(dict.fromkeys(raw_data["skills"]))[:15],
+                    experience=raw_data["experience"],
+                )
+                await asyncio.sleep(random.uniform(0.2, 0.45))
+                return vacancy.model_dump()
+            except asyncio.CancelledError:
                 return None
-            await asyncio.sleep(0.7)
-
-            html = await page.content()
-            soup = BeautifulSoup(html, "html.parser")
-
-            id_match = re.search(r"/vacancy/(\d+)", url)
-            vac_id = id_match.group(1) if id_match else url
-
-            title_el = soup.find(attrs={"data-qa": "vacancy-title"}) or soup.find("h1")
-            if not title_el:
+            except Exception:
                 return None
-            title = title_el.get_text(strip=True)
+            finally:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
 
-            company_el = soup.find(attrs={"data-qa": "vacancy-company-name"})
-            company = company_el.get_text(" ", strip=True) if company_el else "Не указана"
-
-            exp_el = soup.find(attrs={"data-qa": "vacancy-experience"})
-            experience = exp_el.get_text(strip=True) if exp_el else "Не указан"
-
-            desc_el = soup.find(attrs={"data-qa": "vacancy-description"})
-            description = desc_el.get_text(" ", strip=True) if desc_el else ""
-            description = re.sub(r"\s+", " ", description).strip()
-
-            skill_els = soup.find_all(attrs={"data-qa": "skills-element"})
-            if not skill_els:
-                skill_els = soup.find_all(attrs={"data-qa": "bloko-tag__text"})
-            key_skills = [s.get_text(strip=True) for s in skill_els if s.get_text(strip=True)]
-
-            if len(description) < 150:
-                return None
-
-            vacancy = VacancySchema(
-                id=vac_id,
-                search_query=query,
-                title=title,
-                company=company,
-                url=url,
-                description=description[:3500],
-                key_skills=list(dict.fromkeys(key_skills))[:15],
-                experience=experience,
-            )
-            return vacancy.model_dump()
-        except Exception:
-            return None
-
-    async def run(self, queries: List[str], pages_per_query: int = 2, max_vacancies: int = 100) -> List[Dict[str, Any]]:
-        results = []
+    async def run(
+        self,
+        queries: List[str],
+        pages_per_query: int = 5,
+        max_vacancies: int = 100,
+        status_callback=None,
+    ) -> List[Dict[str, Any]]:
         user_data_dir = Path("data/browser_profile")
         user_data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -217,35 +324,67 @@ class HHPlaywrightScraper:
                 user_data_dir=str(user_data_dir),
                 headless=False,
                 args=["--disable-blink-features=AutomationControlled"],
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
                 viewport={"width": 1280, "height": 900},
                 locale="ru-RU",
             )
+            await self._setup_context_routing(context)
             page = context.pages[0] if context.pages else await context.new_page()
+
+            await self._ensure_logged_in(page, status_callback)
+
+            # Собираем ссылки с запасом (+40%), чтобы компенсировать уже откликнутые вакансии
+            target_url_pool = int(max_vacancies * 1.4) + 10
+            effective_pages = max(pages_per_query, (target_url_pool // 20) + 1)
 
             url_to_query: Dict[str, str] = {}
             for query in queries:
-                urls = await self.search_and_collect_urls(page, query, pages=pages_per_query)
+                if status_callback:
+                    status_callback(f"🔎 Собираю ссылки по запросу: «{query}»...")
+                urls = await self.search_and_collect_urls(
+                    page, query, pages=effective_pages, status_callback=status_callback
+                )
                 for u in urls:
                     if u not in url_to_query:
                         url_to_query[u] = query
-                print(f"По ключу '{query}' найдено свежих вакансий: {len(urls)}")
+                print(f"По ключу '{query}' найдено вакансий: {len(urls)}")
+                if len(url_to_query) >= target_url_pool:
+                    break
 
-            items_to_parse = list(url_to_query.items())[:max_vacancies]
-            print(f"\nНачинаем парсинг карточек (всего {len(items_to_parse)} шт.)...")
+            items_to_parse = list(url_to_query.items())[:target_url_pool]
+            print(f"\nНачинаем параллельный парсинг (пул ссылок: {len(items_to_parse)}, цель: {max_vacancies})...")
 
-            for idx, (url, query) in enumerate(items_to_parse, start=1):
-                data = await self.parse_vacancy(page, url, query)
+            semaphore = asyncio.Semaphore(self.concurrency)
+            tasks = [
+                asyncio.create_task(self.parse_vacancy(context, url, query, semaphore, status_callback))
+                for url, query in items_to_parse
+            ]
+
+            results: List[Dict[str, Any]] = []
+            for idx, coro in enumerate(asyncio.as_completed(tasks), start=1):
+                data = await coro
                 if data:
                     results.append(data)
-                if idx % 10 == 0 or idx == len(items_to_parse):
-                    print(f"Обработано {idx}/{len(items_to_parse)} | Успешно сохранено: {len(results)}")
+                if status_callback:
+                    status_callback(
+                        f"📄 Парсинг карточек: {idx}/{len(tasks)} | Собрано новых: {len(results)}/{max_vacancies}"
+                    )
+                if len(results) >= max_vacancies:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    break
 
+            await asyncio.gather(*tasks, return_exceptions=True)
             await context.close()
-        return results
-    async def apply_to_vacancies(self, applications: List[Dict[str, str]]) -> List[str]:
+        return results[:max_vacancies]
+
+    async def apply_to_vacancies(self, applications: List[Dict[str, str]], status_callback=None) -> List[str]:
         """Открывает каждую вакансию, нажимает 'Откликнуться', вставляет письмо и отправляет."""
-        logs = []
+        logs: List[str] = []
         user_data_dir = Path("data/browser_profile")
 
         async with async_playwright() as p:
@@ -263,35 +402,43 @@ class HHPlaywrightScraper:
                 letter = item["letter"]
                 title = item["title"]
 
-                try:
+                if status_callback:
+                    status_callback(f"📨 Отклик {idx}/{len(applications)}: {title[:35]}...")
 
-                    await page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                    await asyncio.sleep(2)
+                try:
+                    for attempt in range(3):
+                        await self._no_captcha_event.wait()
+                        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                        if await self._wait_if_captcha(page, status_callback):
+                            continue
+                        await page.wait_for_selector('[data-qa="vacancy-title"], h1', timeout=7000)
+                        break
 
                     if await self.is_already_applied(page):
-                     logs.append(f"⏭️ {idx}. {title}: уже откликались ранее (пропущено).")
-                     continue
-                    # 1. Ищем кнопку "Откликнуться"
-                    apply_btn = page.locator('[data-qa="vacancy-response-link-top"], [data-qa="vacancy-response-link-bottom"]').first
+                        logs.append(f"⏭️ {idx}. {title}: уже откликались ранее (пропущено).")
+                        continue
+
+                    apply_btn = page.locator(
+                        '[data-qa="vacancy-response-link-top"], [data-qa="vacancy-response-link-bottom"]'
+                    ).first
                     if await apply_btn.count() == 0:
-                        logs.append(f"⏭️ {idx}. {title}: кнопка отклика не найдена (возможно, вы уже откликались).")
+                        logs.append(f"⏭️ {idx}. {title}: кнопка отклика не найдена.")
                         continue
 
                     await apply_btn.click()
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(1.5)
 
-                    # 2. Если открылось модальное окно — ищем поле для сопроводительного письма
-                    letter_input = page.locator('textarea[data-qa="vacancy-response-popup-form-letter-input"], textarea[name="text"]').first
+                    letter_input = page.locator(
+                        'textarea[data-qa="vacancy-response-popup-form-letter-input"], textarea[name="text"]'
+                    ).first
                     if await letter_input.count() == 0:
-                        # Иногда поле скрыто под кнопкой "Добавить сопроводительное"
                         add_letter_btn = page.locator('[data-qa="vacancy-response-letter-toggle"]').first
                         if await add_letter_btn.count() > 0:
                             await add_letter_btn.click()
-                            await asyncio.sleep(1)
+                            await asyncio.sleep(0.8)
 
                     if await letter_input.count() > 0:
                         await letter_input.fill(letter)
-                        await asyncio.sleep(1)
                         submit_btn = page.locator('button[data-qa="vacancy-response-submit-popup"]').first
                         if await submit_btn.count() > 0:
                             await submit_btn.click()
@@ -299,7 +446,6 @@ class HHPlaywrightScraper:
                         else:
                             logs.append(f"⚠️ {idx}. {title}: заполнил письмо, но не нашел кнопку отправки (нужен тест/выбор резюме).")
                     else:
-                        # Если у вакансии мгновенный отклик без модального окна, ищем форму письма после отклика
                         post_letter = page.locator('textarea[data-qa="vacancy-response-letter-text"]').first
                         if await post_letter.count() > 0:
                             await post_letter.fill(letter)
@@ -308,46 +454,13 @@ class HHPlaywrightScraper:
                                 await send_post.click()
                         logs.append(f"✅ {idx}. {title}: отклик отправлен!")
 
-                    # Обязательная антибан-пауза 4–6 секунд между откликами
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(random.uniform(4.0, 5.5))
 
                 except Exception as e:
                     logs.append(f"❌ {idx}. {title}: ошибка при отклике ({e})")
 
             await context.close()
         return logs
-    
-        async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(user_data_dir),
-                headless=False,
-                args=["--disable-blink-features=AutomationControlled"],
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                viewport={"width": 1280, "height": 900},
-                locale="ru-RU",
-            )
-            page = context.pages[0] if context.pages else await context.new_page()
-
-            url_to_query: Dict[str, str] = {}
-            for query in queries:
-                urls = await self.search_and_collect_urls(page, query, pages=pages_per_query)
-                for u in urls:
-                    if u not in url_to_query:
-                        url_to_query[u] = query
-                print(f"По ключу '{query}' найдено свежих вакансий: {len(urls)}")
-
-            items_to_parse = list(url_to_query.items())[:max_vacancies]
-            print(f"\nНачинаем парсинг карточек (всего {len(items_to_parse)} шт.)...")
-
-            for idx, (url, query) in enumerate(items_to_parse, start=1):
-                data = await self.parse_vacancy(page, url, query)
-                if data:
-                    results.append(data)
-                if idx % 10 == 0 or idx == len(items_to_parse):
-                    print(f"Обработано {idx}/{len(items_to_parse)} | Успешно сохранено: {len(results)}")
-
-            await context.close()
-        return results
 
 
 async def main():
@@ -356,8 +469,8 @@ async def main():
         "Machine Learning Engineer",
         "Data Scientist",
     ]
-    scraper = HHPlaywrightScraper()
-    vacancies = await scraper.run(queries=queries, pages_per_query=2, max_vacancies=100)
+    scraper = HHPlaywrightScraper(concurrency=3, block_resources=True)
+    vacancies = await scraper.run(queries=queries, pages_per_query=5, max_vacancies=200)
 
     output_path = Path("data/raw/hh_vacancies.jsonl")
     output_path.parent.mkdir(parents=True, exist_ok=True)

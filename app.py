@@ -5,19 +5,97 @@ if sys.stderr is None:
     sys.stderr = sys.stdout
 
 import asyncio
+import json
 import shutil
+import threading
+import time
 from pathlib import Path
 import gradio as gr
 from src.parser.hh_client import HHPlaywrightScraper
 from src.pipeline.generator import CoverLetterGenerator
 
 TEMP_RESUME = Path("data/resume/uploaded_resume.pdf")
+CHECKPOINT_FILE = Path("data/output/generated_letters.jsonl")
 generator_cache = None
 
-def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool):
+
+def fmt_time(sec: float) -> str:
+    """Форматирует секунды в читаемый вид (например: 01:14.2 или 23.5 сек)."""
+    m, s = divmod(sec, 60)
+    if m >= 1:
+        return f"{int(m)} мин {s:04.1f} сек"
+    return f"{s:.1f} сек"
+
+
+def render_timers_md(
+    parse_elapsed: float | None = None,
+    parse_done: bool = False,
+    parse_msg: str = "Ожидание запуска...",
+    gen_elapsed: float | None = None,
+    gen_done: bool = False,
+    gen_msg: str = "Ожидание завершения парсинга...",
+) -> str:
+    """Формирует красивую панель с двумя таймерами и текущими статусами."""
+    if parse_elapsed is None:
+        p_line = f"⏸ **Этап 1. Парсинг HH.ru:** `{parse_msg}`"
+    elif not parse_done:
+        p_line = f"⏱ **Этап 1. Парсинг HH.ru:** `{fmt_time(parse_elapsed)}` — {parse_msg}"
+    else:
+        p_line = f"✅ **Этап 1. Парсинг HH.ru завершён за `{fmt_time(parse_elapsed)}`** ({parse_msg})"
+
+    if gen_elapsed is None:
+        g_line = f"⏸ **Этап 2. Генерация и Lark:** `{gen_msg}`"
+    elif not gen_done:
+        g_line = f"⏱ **Этап 2. Генерация и Lark:** `{fmt_time(gen_elapsed)}` — {gen_msg}"
+    else:
+        g_line = f"✅ **Этап 2. Генерация и Lark завершён за `{fmt_time(gen_elapsed)}`** ({gen_msg})"
+
+    total_block = ""
+    if parse_done and gen_done and parse_elapsed is not None and gen_elapsed is not None:
+        total_block = f"\n\n🏁 **Общее время выполнения:** `{fmt_time(parse_elapsed + gen_elapsed)}`"
+
+    return f"{p_line}\n\n{g_line}{total_block}"
+
+
+def load_saved_rows() -> tuple[list, set]:
+    """Загружает ранее сохраненные письма с диска."""
+    rows, seen = [], set()
+    if CHECKPOINT_FILE.exists():
+        for line in CHECKPOINT_FILE.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                item = json.loads(line)
+                rows.append([True, item["title"], item["company"], item["url"], item["letter"]])
+                seen.add(item["url"])
+    return rows, seen
+
+
+def save_checkpoint(row: list):
+    """Мгновенно дописывает одно готовое письмо на диск."""
+    CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    record = {"title": row[1], "company": row[2], "url": row[3], "letter": row[4]}
+    with open(CHECKPOINT_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_mode: bool):
     global generator_cache
     if pdf_file is None:
-        return [], "⚠️ Пожалуйста, загрузите PDF-файл вашего резюме."
+        yield [], "⚠️ Загрузите PDF-файл резюме."
+        return
+
+    if not query or not query.strip():
+        yield [], "⚠️ Введите поисковый запрос для HH.ru."
+        return
+
+    if not resume_mode and CHECKPOINT_FILE.exists():
+        CHECKPOINT_FILE.unlink()
+
+    table_rows, processed_urls = load_saved_rows() if resume_mode else ([], set())
+
+    yield table_rows, render_timers_md(
+        parse_elapsed=0.0,
+        parse_msg="Загружаю резюме и RAG-модель...",
+    )
 
     TEMP_RESUME.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(pdf_file.name, TEMP_RESUME)
@@ -27,60 +105,206 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool):
     else:
         generator_cache.rag.load_pdf_resume(TEMP_RESUME)
 
-    scraper = HHPlaywrightScraper()
-    vacancies = asyncio.run(
-        scraper.run(queries=[query], pages_per_query=1, max_vacancies=int(limit))
-    )
+    # =========================================================================
+    # ЭТАП 1: ЖИВОЙ ТАЙМЕР ПАРСИНГА HH.RU
+    # =========================================================================
+    parse_state = {
+        "msg": "Открываю браузер и проверяю авторизацию...",
+        "vacancies": [],
+        "done": False,
+        "error": None,
+    }
+
+    def _update_parse_msg(text: str):
+        parse_state["msg"] = text
+
+    def _parse_worker():
+        try:
+            scraper = HHPlaywrightScraper(concurrency=5, block_resources=True)
+            pages_needed = max(1, (int(limit) // 20) + 1)
+            parse_state["vacancies"] = asyncio.run(
+                scraper.run(
+                    queries=[query.strip()],
+                    pages_per_query=pages_needed,
+                    max_vacancies=int(limit),
+                    status_callback=_update_parse_msg,
+                )
+            )
+        except Exception as e:
+            parse_state["error"] = str(e)
+        finally:
+            parse_state["done"] = True
+
+    t1_start = time.perf_counter()
+    parse_thread = threading.Thread(target=_parse_worker, daemon=True)
+    parse_thread.start()
+
+    while not parse_state["done"]:
+        elapsed_1 = time.perf_counter() - t1_start
+        yield table_rows, render_timers_md(
+            parse_elapsed=elapsed_1,
+            parse_done=False,
+            parse_msg=parse_state["msg"],
+        )
+        time.sleep(0.2)
+
+    parse_thread.join()
+    parse_total = time.perf_counter() - t1_start
+
+    if parse_state["error"]:
+        yield table_rows, f"❌ Ошибка при парсинге ({fmt_time(parse_total)}): {parse_state['error']}"
+        return
+
+    vacancies = parse_state["vacancies"]
+    parse_summary = f"собрано свежих вакансий: {len(vacancies)}"
 
     if not vacancies:
-        return [], "Вакансии по запросу не найдены."
-
-    table_rows = []
-    for vac in vacancies:
-        letter = generator_cache.process_vacancy(
-            title=vac["title"],
-            company=vac["company"],
-            url=vac["url"],
-            skills=vac.get("key_skills", []),
-            description=vac.get("description", ""),
-            sync_to_lark=sync_lark,
+        yield table_rows, render_timers_md(
+            parse_elapsed=parse_total,
+            parse_done=True,
+            parse_msg="новых вакансий без отклика не найдено",
+            gen_msg="Пропущено (нет новых вакансий)",
         )
-        # Колонки: [Откликаться (Да/Нет), Вакансия, Компания, Ссылка, Сопроводительное письмо]
-        table_rows.append([True, vac["title"], vac["company"], vac["url"], letter])
+        return
 
-    return table_rows, f"✅ Сгенерировано писем: {len(table_rows)}. Проверьте тексты в таблице ниже и нажмите «Откликнуться на все»."
+    # =========================================================================
+    # ЭТАП 2: ЖИВОЙ ТАЙМЕР ГЕНЕРАЦИИ ПИСЕМ И ОТПРАВКИ В LARK
+    # =========================================================================
+    unprocessed = [v for v in vacancies if v["url"] not in processed_urls]
+    BATCH_SIZE = 3
+
+    gen_state = {
+        "msg": f"Подготовка генерации для {len(unprocessed)} вакансий...",
+        "done": False,
+        "error": None,
+        "updated": False,
+    }
+
+    def _gen_worker():
+        try:
+            total_to_gen = len(unprocessed)
+            if total_to_gen == 0:
+                gen_state["msg"] = "Все найденные вакансии уже были в чекпоинте"
+                return
+
+            for i in range(0, total_to_gen, BATCH_SIZE):
+                batch = unprocessed[i : i + BATCH_SIZE]
+                batch_end = min(i + BATCH_SIZE, total_to_gen)
+                lark_note = " + отправка в Lark" if sync_lark else ""
+                gen_state["msg"] = (
+                    f"✍️ Генерирую письма ({i + 1}–{batch_end} из {total_to_gen}){lark_note}..."
+                )
+
+                letters = generator_cache.process_vacancies_batch(batch, sync_to_lark=sync_lark)
+                for vac, letter in zip(batch, letters):
+                    row = [True, vac["title"], vac["company"], vac["url"], letter]
+                    save_checkpoint(row)
+                    table_rows.append(row)
+                    processed_urls.add(vac["url"])
+
+                gen_state["updated"] = True
+                gen_state["msg"] = f"💾 Сохранено {len(table_rows)} писем..."
+        except Exception as e:
+            gen_state["error"] = str(e)
+        finally:
+            gen_state["done"] = True
+
+    t2_start = time.perf_counter()
+    gen_thread = threading.Thread(target=_gen_worker, daemon=True)
+    gen_thread.start()
+
+    while not gen_state["done"]:
+        elapsed_2 = time.perf_counter() - t2_start
+        # Обновляем таблицу, как только готова очередная пачка писем
+        current_rows = list(table_rows) if gen_state["updated"] else gr.update()
+        gen_state["updated"] = False
+
+        yield current_rows, render_timers_md(
+            parse_elapsed=parse_total,
+            parse_done=True,
+            parse_msg=parse_summary,
+            gen_elapsed=elapsed_2,
+            gen_done=False,
+            gen_msg=gen_state["msg"],
+        )
+        time.sleep(0.2)
+
+    gen_thread.join()
+    gen_total = time.perf_counter() - t2_start
+
+    if gen_state["error"]:
+        yield table_rows, render_timers_md(
+            parse_elapsed=parse_total,
+            parse_done=True,
+            parse_msg=parse_summary,
+            gen_elapsed=gen_total,
+            gen_done=False,
+            gen_msg=f"❌ Ошибка: {gen_state['error']}",
+        )
+        return
+
+    gen_summary = f"готово писем: {len(table_rows)}" + (", выгружено в Lark" if sync_lark else "")
+    yield table_rows, render_timers_md(
+        parse_elapsed=parse_total,
+        parse_done=True,
+        parse_msg=parse_summary,
+        gen_elapsed=gen_total,
+        gen_done=True,
+        gen_msg=gen_summary,
+    )
+
 
 def send_all_applications(table_data):
     if table_data is None or len(table_data) == 0:
-        return "⚠️ Сначала сгенерируйте список писем."
+        yield "⚠️ Сначала сгенерируйте список писем."
+        return
 
-    # Gradio Dataframe может передать pandas.DataFrame или list of lists
     rows = table_data.values.tolist() if hasattr(table_data, "values") else table_data
-
-    to_apply = []
-    for row in rows:
-        should_apply, title, company, url, letter = row[0], row[1], row[2], row[3], row[4]
-        if should_apply and url and letter:
-            to_apply.append({"title": f"{title} ({company})", "url": url, "letter": str(letter)})
-
+    to_apply = [
+        {"title": f"{r[1]} ({r[2]})", "url": r[3], "letter": str(r[4])}
+        for r in rows if r[0] and r[3] and r[4]
+    ]
     if not to_apply:
-        return "⚠️ Не выбрано ни одной вакансии (проверьте галочки в первом столбце)."
+        yield "⚠️ Не выбрано ни одной вакансии."
+        return
 
-    scraper = HHPlaywrightScraper()
-    logs = asyncio.run(scraper.apply_to_vacancies(to_apply))
-    return "### Отчет об отправке откликов:\n" + "\n".join(logs)
+    apply_state = {
+        "msg": "Запускаю браузер для отправки откликов...",
+        "logs": [],
+        "done": False,
+    }
+
+    def _apply_worker():
+        scraper = HHPlaywrightScraper()
+        apply_state["logs"] = asyncio.run(
+            scraper.apply_to_vacancies(to_apply, status_callback=lambda m: apply_state.update({"msg": m}))
+        )
+        apply_state["done"] = True
+
+    t_start = time.perf_counter()
+    th = threading.Thread(target=_apply_worker, daemon=True)
+    th.start()
+
+    while not apply_state["done"]:
+        elapsed = time.perf_counter() - t_start
+        yield f"⏱ **Отправка откликов:** `{fmt_time(elapsed)}` — {apply_state['msg']}"
+        time.sleep(0.2)
+
+    th.join()
+    total = time.perf_counter() - t_start
+    yield f"✅ **Отправка откликов завершена за `{fmt_time(total)}`**\n\n### Отчет об отправке:\n" + "\n".join(apply_state["logs"])
+
 
 with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as demo:
     gr.Markdown("# AI-помощник для откликов на HH.ru (RAG + QLoRA + Auto-Apply)")
-
     with gr.Row():
         with gr.Column(scale=1):
-            pdf_input = gr.File(label="1. Ваше резюме (.pdf)", file_types=[".pdf"])
-            query_input = gr.Textbox(label="2. Запрос на HH.ru", value="Python ML разработчик")
-            limit_slider = gr.Slider(minimum=1, maximum=15, value=3, step=1, label="Сколько вакансий собрать")
-            lark_checkbox = gr.Checkbox(label="Дублировать в CRM Lark Base", value=True)
-            gen_btn = gr.Button("Шаг 1: Собрать вакансии и написать письма", variant="primary")
-
+            pdf_input = gr.File(label="1. Резюме (.pdf)", file_types=[".pdf"])
+            query_input = gr.Textbox(label="2. Запрос на HH.ru", value="")
+            limit_slider = gr.Slider(minimum=1, maximum=200, value=20, step=1, label="Лимит вакансий")
+            lark_checkbox = gr.Checkbox(label="Дублировать в Lark Base", value=True)
+            resume_checkbox = gr.Checkbox(label="Продолжить с прошлого чекпоинта", value=True)
+            gen_btn = gr.Button("Шаг 1: Собрать и написать письма", variant="primary")
         with gr.Column(scale=2):
             status_box = gr.Markdown("Загрузите резюме и нажмите **Шаг 1**.")
             apps_table = gr.Dataframe(
@@ -88,22 +312,16 @@ with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as 
                 datatype=["bool", "str", "str", "str", "str"],
                 interactive=True,
                 wrap=True,
-                label="Список подготовленных откликов (тексты можно редактировать прямо в таблице)",
             )
-            apply_btn = gr.Button("🚀 Шаг 2: Откликнуться на все выбранные вакансии", variant="stop")
+            apply_btn = gr.Button("🚀 Шаг 2: Откликнуться на выбранные", variant="stop")
             apply_logs = gr.Markdown()
 
     gen_btn.click(
         fn=generate_letters,
-        inputs=[pdf_input, query_input, limit_slider, lark_checkbox],
+        inputs=[pdf_input, query_input, limit_slider, lark_checkbox, resume_checkbox],
         outputs=[apps_table, status_box],
     )
-
-    apply_btn.click(
-        fn=send_all_applications,
-        inputs=[apps_table],
-        outputs=apply_logs,
-    )
+    apply_btn.click(fn=send_all_applications, inputs=[apps_table], outputs=apply_logs)
 
 if __name__ == "__main__":
     demo.launch(inbrowser=True)

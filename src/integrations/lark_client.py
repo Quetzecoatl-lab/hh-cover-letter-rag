@@ -1,4 +1,5 @@
 import os
+import time
 import requests
 from dotenv import load_dotenv
 
@@ -12,60 +13,88 @@ class LarkBaseClient:
         self.app_secret = os.getenv("LARK_APP_SECRET")
         self.app_token = os.getenv("LARK_APP_TOKEN")
         self.table_id = os.getenv("LARK_TABLE_ID")
-        self.base_url = "https://" + "open." + "larksuite.com" + "/open-apis"
+        self.base_url = "https://open." + "larksuite.com" + "/open-apis"
 
-    # def _get_tenant_token(self) -> str:
-    #     url = f"{self.base_url}/auth/v3/tenant_access_token/internal"
-    #     resp = requests.post(
-    #         url,
-    #         json={"app_id": self.app_id, "app_secret": self.app_secret},
-    #         timeout=10,
-    #     )
-    #     data = resp.json()
-    #     if data.get("code") != 0:
-    #         raise RuntimeError(f"Ошибка авторизации Lark: {data}")
-    #     return data["tenant_access_token"]
+        self._token: str | None = None
+        self._token_expires_at: float = 0
+
+    def is_configured(self) -> bool:
+        """Проверяет, заданы ли все ключи для интеграции с Lark."""
+        return all([self.app_id, self.app_secret, self.app_token, self.table_id])
+
+    def _request_with_retry(self, method: str, url: str, retries: int = 3, **kwargs) -> dict:
+        """Выполняет HTTP-запрос с повторами при временных ошибках сервера (5xx) и проверкой JSON."""
+        for attempt in range(retries):
+            try:
+                resp = requests.request(method, url, timeout=10, **kwargs)
+
+                if resp.status_code in (500, 502, 503, 504):
+                    if attempt < retries - 1:
+                        time.sleep(2 ** attempt)
+                        continue
+                    raise RuntimeError(f"Сервер Lark временно недоступен (HTTP {resp.status_code})")
+
+                resp.raise_for_status()
+
+                try:
+                    return resp.json()
+                except requests.exceptions.JSONDecodeError as e:
+                    raise RuntimeError(f"Lark вернул не JSON (HTTP {resp.status_code}): {resp.text[:200]}") from e
+
+            except requests.exceptions.RequestException as e:
+                if attempt == retries - 1:
+                    raise RuntimeError(f"Сетевая ошибка при обращении к Lark API: {e}") from e
+                time.sleep(2 ** attempt)
+
+        raise RuntimeError("Превышено количество попыток запроса к Lark API")
 
     def _get_tenant_token(self) -> str:
+        """Получает или возвращает кэшированный tenant_access_token."""
+        if self._token and time.time() < self._token_expires_at - 300:
+            return self._token
+
         url = f"{self.base_url}/auth/v3/tenant_access_token/internal"
-        resp = requests.post(
+        data = self._request_with_retry(
+            "POST",
             url,
             json={"app_id": self.app_id, "app_secret": self.app_secret},
-            timeout=10,
         )
-        print(f"Статус: {resp.status_code} | URL: {resp.url} | Ответ: {resp.text[:300]}")
-        data = resp.json()
+
         if data.get("code") != 0:
             raise RuntimeError(f"Ошибка авторизации Lark: {data}")
-        return data["tenant_access_token"]
+
+        self._token = data["tenant_access_token"]
+        self._token_expires_at = time.time() + data.get("expire", 7200)
+        return self._token
 
     def add_vacancy_record(self, title: str, company: str, url: str, skills: list[str], cover_letter: str) -> dict:
-        """Добавляет новую строку с вакансией и письмом в таблицу Lark Base."""
-        token = self._get_tenant_token()
-        endpoint = f"{self.base_url}/bitable/v1/apps/{self.app_token}/tables/{self.table_id}/records"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=utf-8",
-        }
-        payload = {
-            "fields": {
-                "Вакансия": title,
-                "Компания": company,
-                "Ссылка": {"text": "Открыть на HH", "link": url},
-                "Навыки": ", ".join(skills),
-                "Сопроводительное письмо": cover_letter,
-            }
-        }
-        resp = requests.post(endpoint, headers=headers, json=payload, timeout=10)
-        return resp.json()
+        """Добавляет новую строку с вакансией и письмом в таблицу Lark Base (не роняя пайплайн при сбое)."""
+        if not self.is_configured():
+            return {"status": "skipped", "reason": "Lark credentials not set"}
 
-if __name__ == "__main__":
-    client = LarkBaseClient()
-    res = client.add_vacancy_record(
-        title="Python / AI Engineer",
-        company="Test Company",
-        url="https://hh.ru",
-        skills=["Python", "LangChain", "QLoRA"],
-        cover_letter="Тестовое письмо из пайплайна.",
-    )
-    print("Ответ Lark API:", res)
+        try:
+            token = self._get_tenant_token()
+            endpoint = f"{self.base_url}/bitable/v1/apps/{self.app_token}/tables/{self.table_id}/records"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            }
+            payload = {
+                "fields": {
+                    "Вакансия": title,
+                    "Компания": company,
+                    "Ссылка": {"text": "Открыть на HH", "link": url},
+                    "Навыки": ", ".join(skills),
+                    "Сопроводительное письмо": cover_letter,
+                }
+            }
+
+            data = self._request_with_retry("POST", endpoint, headers=headers, json=payload)
+            if data.get("code") != 0:
+                print(f"[Warning] Ошибка записи в Lark Base: {data}")
+                return {"status": "error", "detail": data}
+
+            return {"status": "success", "data": data}
+        except Exception as e:
+            print(f"[Warning] Не удалось отправить запись в Lark Base (продолжаем работу): {e}")
+            return {"status": "error", "reason": str(e)}
