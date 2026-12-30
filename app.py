@@ -61,8 +61,9 @@ def load_saved_rows() -> tuple[list, set]:
         for line in CHECKPOINT_FILE.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 item = json.loads(line)
+                status = item.get("status", "⏳ Ожидает отклика")
                 score = item.get("relevance_score", 0.0)
-                rows.append([True, score, item["title"], item["company"], item["url"], item["letter"]])
+                rows.append([True, status, score, item["title"], item["company"], item["url"], item["letter"]])
                 seen.add(item["url"])
     return rows, seen
 
@@ -70,11 +71,12 @@ def load_saved_rows() -> tuple[list, set]:
 def save_checkpoint(row: list):
     CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = {
-        "relevance_score": row[1],
-        "title": row[2],
-        "company": row[3],
-        "url": row[4],
-        "letter": row[5],
+        "status": row[1],
+        "relevance_score": row[2],
+        "title": row[3],
+        "company": row[4],
+        "url": row[5],
+        "letter": row[6],
     }
     with open(CHECKPOINT_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -206,7 +208,7 @@ def generate_letters(
                 letters = generator_cache.process_vacancies_batch(batch, sync_to_lark=sync_lark)
                 for vac, letter in zip(batch, letters):
                     score = round(vac.get("relevance_score") or 0.0, 3)
-                    row = [True, score, vac["title"], vac["company"], vac["url"], letter]
+                    row = [True, "⏳ Ожидает отклика", score, vac["title"], vac["company"], vac["url"], letter]
                     save_checkpoint(row)
                     table_rows.append(row)
                     processed_urls.add(vac["url"])
@@ -264,29 +266,32 @@ def generate_letters(
 
 def send_all_applications(table_data, account_name: str):
     if table_data is None or len(table_data) == 0:
-        yield "⚠️ Сначала сгенерируйте список писем."
+        yield gr.update(), "⚠️ Сначала сгенерируйте список писем."
         return
 
-    rows = table_data.values.tolist() if hasattr(table_data, "values") else table_data
+    rows = table_data.values.tolist() if hasattr(table_data, "values") else [list(r) for r in table_data]
     to_apply = [
-        {"title": f"{r[2]} ({r[3]})", "url": r[4], "letter": str(r[5])}
-        for r in rows if r[0] and r[4] and r[5]
+        {"title": f"{r[3]} ({r[4]})", "url": r[5], "letter": str(r[6])}
+        for r in rows if r[0] and r[5] and r[6]
     ]
     if not to_apply:
-        yield "⚠️ Не выбрано ни одной вакансии."
+        yield rows, "⚠️ Не выбрано ни одной вакансии."
         return
 
     apply_state = {
         "msg": "Запускаю браузер для отправки откликов...",
         "logs": [],
+        "statuses": {},
         "done": False,
     }
 
     def _apply_worker():
         scraper = HHPlaywrightScraper(profile_name=account_name or "default")
-        apply_state["logs"] = asyncio.run(
+        logs, statuses = asyncio.run(
             scraper.apply_to_vacancies(to_apply, status_callback=lambda m: apply_state.update({"msg": m}))
         )
+        apply_state["logs"] = logs
+        apply_state["statuses"] = statuses
         apply_state["done"] = True
 
     t_start = time.perf_counter()
@@ -295,12 +300,36 @@ def send_all_applications(table_data, account_name: str):
 
     while not apply_state["done"]:
         elapsed = time.perf_counter() - t_start
-        yield f"⏱ **Отправка откликов:** `{fmt_time(elapsed)}` — {apply_state['msg']}"
+        yield gr.update(), f"⏱ **Отправка откликов:** `{fmt_time(elapsed)}` — {apply_state['msg']}"
         time.sleep(0.2)
 
     th.join()
     total = time.perf_counter() - t_start
-    yield f"✅ **Отправка откликов завершена за `{fmt_time(total)}`**\n\n### Отчет об отправке:\n" + "\n".join(apply_state["logs"])
+
+    # Проставляем статусы напротив каждой строки в таблице и перезаписываем чекпоинт
+    statuses_map = apply_state["statuses"]
+    for r in rows:
+        url = r[5]
+        if url in statuses_map:
+            r[1] = statuses_map[url]
+            if statuses_map[url].startswith("✅"):
+                r[0] = False
+
+    CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
+        for r in rows:
+            record = {
+                "status": r[1],
+                "relevance_score": r[2],
+                "title": r[3],
+                "company": r[4],
+                "url": r[5],
+                "letter": r[6],
+            }
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    summary_md = f"✅ **Отправка откликов завершена за `{fmt_time(total)}`**\n\n### Отчет об отправке:\n" + "\n".join(apply_state["logs"])
+    yield rows, summary_md
 
 
 with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as demo:
@@ -330,8 +359,8 @@ with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as 
         with gr.Column(scale=2):
             status_box = gr.Markdown("Загрузите резюме и нажмите **Шаг 1**.")
             apps_table = gr.Dataframe(
-                headers=["Отклик", "Скор", "Вакансия", "Компания", "URL", "Сопроводительное письмо"],
-                datatype=["bool", "number", "str", "str", "str", "str"],
+                headers=["Отклик", "Статус", "Скор", "Вакансия", "Компания", "URL", "Сопроводительное письмо"],
+                datatype=["bool", "str", "number", "str", "str", "str", "str"],
                 interactive=True,
                 wrap=True,
             )
@@ -346,7 +375,7 @@ with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as 
     apply_btn.click(
         fn=send_all_applications,
         inputs=[apps_table, account_dropdown],
-        outputs=apply_logs,
+        outputs=[apps_table, apply_logs],
     )
 
 if __name__ == "__main__":

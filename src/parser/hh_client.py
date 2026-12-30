@@ -19,12 +19,24 @@ class VacancySchema(BaseModel):
     description: str
     key_skills: List[str] = Field(default_factory=list)
     experience: str
+    relevance_score: float | None = None
+    matched_chunks: List[str] = Field(default_factory=list)
 
 
 class HHPlaywrightScraper:
     BASE_DOMAIN = "https://hh.ru"
-    
-    def __init__(self, concurrency: int = 3, block_resources: bool = True, profile_name: str = "default", user_data_dir: str = ".hh_browser_profile", headless: bool = False, max_concurrency: int = 3, rag=None, min_score: float = 0.78,):
+
+    def __init__(
+        self,
+        concurrency: int = 3,
+        block_resources: bool = True,
+        profile_name: str = "default",
+        user_data_dir: str = ".hh_browser_profile",
+        headless: bool = False,
+        max_concurrency: int = 3,
+        rag=None,
+        min_score: float = 0.78,
+    ):
         self.concurrency = concurrency
         self.block_resources = block_resources
         safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", profile_name.strip() or "default")
@@ -37,6 +49,7 @@ class HHPlaywrightScraper:
         self.max_concurrency = max_concurrency
         self.rag = rag
         self.min_score = min_score
+
     async def _setup_context_routing(self, context: BrowserContext) -> None:
         """Блокирует только тяжёлое медиа и шрифты, оставляя картинки и стили для капчи."""
         if not self.block_resources:
@@ -234,7 +247,7 @@ class HHPlaywrightScraper:
         semaphore: asyncio.Semaphore,
         status_callback=None,
     ) -> Dict[str, Any] | None:
-        """Открывает вакансию в отдельной вкладке под семафором, при капче ждёт и перезагружает URL."""
+        """Открывает вакансию в отдельной вкладке под семафором, оценивает через RAG и парсит."""
         await self._no_captcha_event.wait()
         async with semaphore:
             await self._no_captcha_event.wait()
@@ -289,6 +302,25 @@ class HHPlaywrightScraper:
                 if not raw_data["title"] or len(description) < 150:
                     return None
 
+                clean_skills = list(dict.fromkeys(raw_data["skills"]))[:15]
+                relevance_score = None
+                matched_chunks: List[str] = []
+
+                if self.rag is not None:
+                    relevance_score, matched_chunks = await asyncio.to_thread(
+                        self.rag.evaluate_vacancy,
+                        raw_data["title"],
+                        description,
+                        clean_skills,
+                        3,
+                    )
+                    if relevance_score < self.min_score:
+                        print(
+                            f"⏭️ Пропуск по релевантности ({relevance_score:.3f} < {self.min_score}): "
+                            f"{raw_data['title']} ({raw_data['company']})"
+                        )
+                        return None
+
                 id_match = re.search(r"/vacancy/(\d+)", url)
                 vac_id = id_match.group(1) if id_match else url
 
@@ -299,8 +331,10 @@ class HHPlaywrightScraper:
                     company=raw_data["company"],
                     url=url,
                     description=description[:3500],
-                    key_skills=list(dict.fromkeys(raw_data["skills"]))[:15],
+                    key_skills=clean_skills,
                     experience=raw_data["experience"],
+                    relevance_score=relevance_score,
+                    matched_chunks=matched_chunks,
                 )
                 await asyncio.sleep(random.uniform(0.2, 0.45))
                 return vacancy.model_dump()
@@ -340,7 +374,8 @@ class HHPlaywrightScraper:
 
             await self._ensure_logged_in(page, status_callback)
 
-            target_url_pool = int(max_vacancies * 1.4) + 10
+            multiplier = 2.5 if self.rag is not None else 1.4
+            target_url_pool = int(max_vacancies * multiplier) + 15
             effective_pages = max(pages_per_query, (target_url_pool // 20) + 1)
 
             url_to_query: Dict[str, str] = {}
@@ -373,7 +408,7 @@ class HHPlaywrightScraper:
                     results.append(data)
                 if status_callback:
                     status_callback(
-                        f"📄 Парсинг карточек: {idx}/{len(tasks)} | Собрано новых: {len(results)}/{max_vacancies}"
+                        f"📄 Парсинг карточек: {idx}/{len(tasks)} | Отобрано подходящих: {len(results)}/{max_vacancies}"
                     )
                 if len(results) >= max_vacancies:
                     for t in tasks:
@@ -385,9 +420,40 @@ class HHPlaywrightScraper:
             await context.close()
         return results[:max_vacancies]
 
-    async def apply_to_vacancies(self, applications: List[Dict[str, str]], status_callback=None) -> List[str]:
-        """Открывает каждую вакансию, нажимает 'Откликнуться', вставляет письмо и отправляет."""
+    async def _has_employer_questionnaire(self, page: Page) -> bool:
+        """Проверяет, открылась ли анкета / вопросы работодателя при отклике."""
+        if "/applicant/vacancy_response" in page.url:
+            return True
+
+        return await page.evaluate(
+            """() => {
+                const selectors = [
+                    '[data-qa="task-body"]',
+                    '[data-qa="vacancy-response-popup-form-tasks"]',
+                    'textarea[name^="task_"]',
+                    'input[name^="task_"]',
+                    'form[action*="vacancy_response"]'
+                ];
+                if (selectors.some(sel => document.querySelector(sel))) {
+                    return true;
+                }
+                const bodyText = (document.body?.innerText || '').toLowerCase();
+                return (
+                    bodyText.includes('ответьте на вопросы работодателя') ||
+                    bodyText.includes('для отклика необходимо ответить на вопросы')
+                );
+            }"""
+        )
+
+    async def apply_to_vacancies(
+        self, applications: List[Dict[str, str]], status_callback=None
+    ) -> tuple[List[str], Dict[str, str]]:
+        """
+        Отправляет отклики и проверяет наличие анкеты работодателя.
+        Возвращает (логи_текстом, словарь {url: статус_для_таблицы}).
+        """
         logs: List[str] = []
+        statuses: Dict[str, str] = {}
         self.profile_dir.mkdir(parents=True, exist_ok=True)
 
         async with async_playwright() as p:
@@ -418,19 +484,28 @@ class HHPlaywrightScraper:
                         break
 
                     if await self.is_already_applied(page):
-                        logs.append(f"⏭️ {idx}. {title}: уже откликались ранее (пропущено).")
+                        statuses[url] = "✅ Отправлено ранее"
+                        logs.append(f"⏭️ {idx}. {title}: уже откликались ранее.")
                         continue
 
                     apply_btn = page.locator(
                         '[data-qa="vacancy-response-link-top"], [data-qa="vacancy-response-link-bottom"]'
                     ).first
                     if await apply_btn.count() == 0:
+                        statuses[url] = "❌ Не отправлено (нет кнопки)"
                         logs.append(f"⏭️ {idx}. {title}: кнопка отклика не найдена.")
                         continue
 
                     await apply_btn.click()
                     await asyncio.sleep(1.5)
 
+                    # 1. Проверяем, не перекинуло ли сразу на анкету работодателя
+                    if await self._has_employer_questionnaire(page):
+                        statuses[url] = "⚠️ Не отправлено (нужна анкета)"
+                        logs.append(f"⚠️ {idx}. {title}: требуется заполнить анкету работодателя (пропущено).")
+                        continue
+
+                    # 2. Ищем поле для сопроводительного письма в модалке
                     letter_input = page.locator(
                         'textarea[data-qa="vacancy-response-popup-form-letter-input"], textarea[name="text"]'
                     ).first
@@ -445,25 +520,41 @@ class HHPlaywrightScraper:
                         submit_btn = page.locator('button[data-qa="vacancy-response-submit-popup"]').first
                         if await submit_btn.count() > 0:
                             await submit_btn.click()
-                            logs.append(f"✅ {idx}. {title}: отклик с письмом успешно отправлен!")
+                            await asyncio.sleep(1.5)
+
+                            # 3. Проверяем, не открылась ли анкета ПОСЛЕ нажатия кнопки отправки
+                            if await self._has_employer_questionnaire(page):
+                                statuses[url] = "⚠️ Не отправлено (нужна анкета)"
+                                logs.append(f"⚠️ {idx}. {title}: после клика открылась анкета работодателя.")
+                            else:
+                                statuses[url] = "✅ Отправлено"
+                                logs.append(f"✅ {idx}. {title}: отклик с письмом успешно отправлен!")
                         else:
-                            logs.append(f"⚠️ {idx}. {title}: заполнил письмо, но не нашел кнопку отправки (нужен тест/выбор резюме).")
+                            statuses[url] = "⚠️ Не отправлено (нужна анкета/выбор)"
+                            logs.append(f"⚠️ {idx}. {title}: не найдена кнопка отправки (анкета или выбор резюме).")
                     else:
-                        post_letter = page.locator('textarea[data-qa="vacancy-response-letter-text"]').first
-                        if await post_letter.count() > 0:
-                            await post_letter.fill(letter)
-                            send_post = page.locator('button[data-qa="vacancy-response-letter-submit"]').first
-                            if await send_post.count() > 0:
-                                await send_post.click()
-                        logs.append(f"✅ {idx}. {title}: отклик отправлен!")
+                        # Вариант, когда отклик уходит сразу, а поле письма появляется постфактум
+                        if await self._has_employer_questionnaire(page):
+                            statuses[url] = "⚠️ Не отправлено (нужна анкета)"
+                            logs.append(f"⚠️ {idx}. {title}: требуется заполнить анкету работодателя.")
+                        else:
+                            post_letter = page.locator('textarea[data-qa="vacancy-response-letter-text"]').first
+                            if await post_letter.count() > 0:
+                                await post_letter.fill(letter)
+                                send_post = page.locator('button[data-qa="vacancy-response-letter-submit"]').first
+                                if await send_post.count() > 0:
+                                    await send_post.click()
+                            statuses[url] = "✅ Отправлено"
+                            logs.append(f"✅ {idx}. {title}: отклик отправлен!")
 
                     await asyncio.sleep(random.uniform(4.0, 5.5))
 
                 except Exception as e:
+                    statuses[url] = "❌ Не отправлено (ошибка)"
                     logs.append(f"❌ {idx}. {title}: ошибка при отклике ({e})")
 
             await context.close()
-        return logs
+        return logs, statuses
 
 
 async def main():
