@@ -1,6 +1,10 @@
-2026/12/18-21:32:24.036 eed0 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/MANIFEST-000001
-2026/12/18-21:32:24.037 eed0 Recovering log #9
-2026/12/18-21:32:24.038 eed0 Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/000009.log 
-2026/12/18-21:32:32.888 cbb4 Level-0 table #13: started
-2026/12/18-21:32:32.898 cbb4 Level-0 table #13: 16427 bytes OK
-2026/12/18-21:32:32.905 cbb4 Delete type=0 #9
+2026/12/30-14:31:05.872 1a74 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/MANIFEST-000001
+2026/12/30-14:31:05.874 1a74 Recovering log #42
+2026/12/30-14:31:05.874 1a74 Level-0 table #45: started
+2026/12/30-14:31:05.880 1a74 Level-0 table #45: 10237 bytes OK
+2026/12/30-14:31:05.887 1a74 Delete type=0 #42
+2026/12/30-14:31:27.642 8ad0 Level-0 table #48: started
+2026/12/30-14:31:27.649 8ad0 Level-0 table #48: 12171 bytes OK
+2026/12/30-14:31:27.652 8ad0 Delete type=0 #46
+2026/12/30-14:31:27.689 1a74 Level-0 table #50: started
+2026/12/30-14:31:27.700 1a74 Level-0 table #50: 12593 bytes OK

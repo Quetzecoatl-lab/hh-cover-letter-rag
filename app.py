@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 import gradio as gr
+from src.integrations.lark_client import LarkBaseClient
 from src.parser.hh_client import HHPlaywrightScraper
 from src.pipeline.generator import CoverLetterGenerator
 
@@ -55,8 +56,8 @@ def render_timers_md(
     return f"{p_line}\n\n{g_line}{total_block}"
 
 
-def load_saved_rows() -> tuple[list, set]:
-    rows, seen = [], set()
+def load_saved_rows() -> tuple[list, set, dict[str, str]]:
+    rows, seen, lark_ids = [], set(), {}
     if CHECKPOINT_FILE.exists():
         for line in CHECKPOINT_FILE.read_text(encoding="utf-8").splitlines():
             if line.strip():
@@ -65,10 +66,12 @@ def load_saved_rows() -> tuple[list, set]:
                 score = item.get("relevance_score", 0.0)
                 rows.append([True, status, score, item["title"], item["company"], item["url"], item["letter"]])
                 seen.add(item["url"])
-    return rows, seen
+                if item.get("lark_record_id"):
+                    lark_ids[item["url"]] = item["lark_record_id"]
+    return rows, seen, lark_ids
 
 
-def save_checkpoint(row: list):
+def save_checkpoint(row: list, lark_record_id: str | None = None):
     CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "status": row[1],
@@ -77,6 +80,7 @@ def save_checkpoint(row: list):
         "company": row[4],
         "url": row[5],
         "letter": row[6],
+        "lark_record_id": lark_record_id,
     }
     with open(CHECKPOINT_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -103,7 +107,7 @@ def generate_letters(
     if not resume_mode and CHECKPOINT_FILE.exists():
         CHECKPOINT_FILE.unlink()
 
-    table_rows, processed_urls = load_saved_rows() if resume_mode else ([], set())
+    table_rows, processed_urls, lark_ids_map = load_saved_rows() if resume_mode else ([], set(), {})
 
     yield table_rows, render_timers_md(
         parse_elapsed=0.0,
@@ -208,10 +212,13 @@ def generate_letters(
                 letters = generator_cache.process_vacancies_batch(batch, sync_to_lark=sync_lark)
                 for vac, letter in zip(batch, letters):
                     score = round(vac.get("relevance_score") or 0.0, 3)
+                    rec_id = vac.get("lark_record_id")
                     row = [True, "⏳ Ожидает отклика", score, vac["title"], vac["company"], vac["url"], letter]
-                    save_checkpoint(row)
+                    save_checkpoint(row, rec_id)
                     table_rows.append(row)
                     processed_urls.add(vac["url"])
+                    if rec_id:
+                        lark_ids_map[vac["url"]] = rec_id
 
                 gen_state["updated"] = True
                 gen_state["msg"] = f"💾 Сохранено {len(table_rows)} писем..."
@@ -306,14 +313,20 @@ def send_all_applications(table_data, account_name: str):
     th.join()
     total = time.perf_counter() - t_start
 
-    # Проставляем статусы напротив каждой строки в таблице и перезаписываем чекпоинт
+    # Проставляем статусы в таблице, обновляем Lark Base и перезаписываем чекпоинт
+    lark_client = LarkBaseClient()
+    _, _, lark_ids_map = load_saved_rows()
     statuses_map = apply_state["statuses"]
+
     for r in rows:
         url = r[5]
         if url in statuses_map:
             r[1] = statuses_map[url]
             if statuses_map[url].startswith("✅"):
                 r[0] = False
+            rec_id = lark_ids_map.get(url)
+            if rec_id:
+                lark_client.update_vacancy_status(rec_id, statuses_map[url])
 
     CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
@@ -325,6 +338,7 @@ def send_all_applications(table_data, account_name: str):
                 "company": r[4],
                 "url": r[5],
                 "letter": r[6],
+                "lark_record_id": lark_ids_map.get(r[5]),
             }
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 

@@ -151,11 +151,14 @@ class CoverLetterGenerator:
             letters.append(letter)
 
             if sync_to_lark:
-                self.lark.add_vacancy_record(
+                res = self.lark.add_vacancy_record(
                     vac["title"],
                     vac["company"],
                     vac["url"],
                     vac.get("key_skills", []),
                     letter,
+                    status="Ожидает отклика",
                 )
+                vac["lark_record_id"] = res.get("record_id")
+                
         return letters

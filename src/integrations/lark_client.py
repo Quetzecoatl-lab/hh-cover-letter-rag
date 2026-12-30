@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 class LarkBaseClient:
-    """Клиент для записи сгенерированных откликов в CRM Lark Base."""
+    """Клиент для записи и обновления статусов откликов в CRM Lark Base."""
 
     def __init__(self):
         self.app_id = os.getenv("LARK_APP_ID")
@@ -67,8 +67,30 @@ class LarkBaseClient:
         self._token_expires_at = time.time() + data.get("expire", 7200)
         return self._token
 
-    def add_vacancy_record(self, title: str, company: str, url: str, skills: list[str], cover_letter: str) -> dict:
-        """Добавляет новую строку с вакансией и письмом в таблицу Lark Base (не роняя пайплайн при сбое)."""
+    @staticmethod
+    def _clean_status(status: str) -> str:
+        """Убирает эмодзи из статуса таблицы для аккуратной записи в Single Select / Text в Lark."""
+        mapping = {
+            "⏳ Ожидает отклика": "Ожидает отклика",
+            "✅ Отправлено": "Отправлено",
+            "✅ Отправлено ранее": "Отправлено ранее",
+            "⚠️ Не отправлено (нужна анкета)": "Нужна анкета",
+            "⚠️ Не отправлено (нужна анкета/выбор)": "Нужна анкета",
+            "❌ Не отправлено (нет кнопки)": "Ошибка",
+            "❌ Не отправлено (ошибка)": "Ошибка",
+        }
+        return mapping.get(status, status.lstrip("⏳✅⚠️❌ ").strip())
+
+    def add_vacancy_record(
+        self,
+        title: str,
+        company: str,
+        url: str,
+        skills: list[str],
+        cover_letter: str,
+        status: str = "Ожидает отклика",
+    ) -> dict:
+        """Добавляет новую строку в Lark Base и возвращает её record_id."""
         if not self.is_configured():
             return {"status": "skipped", "reason": "Lark credentials not set"}
 
@@ -86,6 +108,7 @@ class LarkBaseClient:
                     "Ссылка": {"text": "Открыть на HH", "link": url},
                     "Навыки": ", ".join(skills),
                     "Сопроводительное письмо": cover_letter,
+                    "Статус": self._clean_status(status),
                 }
             }
 
@@ -94,7 +117,36 @@ class LarkBaseClient:
                 print(f"[Warning] Ошибка записи в Lark Base: {data}")
                 return {"status": "error", "detail": data}
 
-            return {"status": "success", "data": data}
+            record_id = data.get("data", {}).get("record", {}).get("record_id")
+            return {"status": "success", "record_id": record_id, "data": data}
         except Exception as e:
             print(f"[Warning] Не удалось отправить запись в Lark Base (продолжаем работу): {e}")
+            return {"status": "error", "reason": str(e)}
+
+    def update_vacancy_status(self, record_id: str, status: str) -> dict:
+        """Обновляет колонку 'Статус' существующей записи в Lark Base по её record_id."""
+        if not self.is_configured() or not record_id:
+            return {"status": "skipped", "reason": "Not configured or missing record_id"}
+
+        try:
+            token = self._get_tenant_token()
+            endpoint = f"{self.base_url}/bitable/v1/apps/{self.app_token}/tables/{self.table_id}/records/{record_id}"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+            }
+            payload = {
+                "fields": {
+                    "Статус": self._clean_status(status),
+                }
+            }
+
+            data = self._request_with_retry("PUT", endpoint, headers=headers, json=payload)
+            if data.get("code") != 0:
+                print(f"[Warning] Ошибка обновления статуса в Lark Base ({record_id}): {data}")
+                return {"status": "error", "detail": data}
+
+            return {"status": "success", "data": data}
+        except Exception as e:
+            print(f"[Warning] Не удалось обновить статус в Lark Base ({record_id}): {e}")
             return {"status": "error", "reason": str(e)}

@@ -450,7 +450,9 @@ class HHPlaywrightScraper:
     ) -> tuple[List[str], Dict[str, str]]:
         """
         Отправляет отклики и проверяет наличие анкеты работодателя.
-        Возвращает (логи_текстом, словарь {url: статус_для_таблицы}).
+        Поддерживает оба сценария HH.ru:
+        1) Модальное окно выбора резюме -> «Добавить сопроводительное» -> «Откликнуться»
+        2) Мгновенный отклик -> блок «Резюме доставлено» на странице -> «Приложить сопроводительное» -> «Отправить»
         """
         logs: List[str] = []
         statuses: Dict[str, str] = {}
@@ -505,24 +507,57 @@ class HHPlaywrightScraper:
                         logs.append(f"⚠️ {idx}. {title}: требуется заполнить анкету работодателя (пропущено).")
                         continue
 
-                    # 2. Ищем поле для сопроводительного письма в модалке
+                    # 2. Ищем поле ввода письма (вдруг уже открыто в модалке или на странице)
                     letter_input = page.locator(
-                        'textarea[data-qa="vacancy-response-popup-form-letter-input"], textarea[name="text"]'
+                        'textarea[data-qa="vacancy-response-popup-form-letter-input"], '
+                        'textarea[data-qa="vacancy-response-letter-text"], '
+                        'textarea[data-qa="vacancy-response-letter-input"], '
+                        'div[role="dialog"] textarea, '
+                        'textarea[name="text"]'
                     ).first
-                    if await letter_input.count() == 0:
-                        add_letter_btn = page.locator('[data-qa="vacancy-response-letter-toggle"]').first
+
+                    # 3. Если поле не видно — нажимаем «Приложить сопроводительное» / «Добавить сопроводительное»
+                    if await letter_input.count() == 0 or not await letter_input.is_visible():
+                        add_letter_btn = page.locator(
+                            '[data-qa="vacancy-response-letter-toggle"], '
+                            'button:has-text("Приложить сопроводительное"), '
+                            'button:has-text("Добавить сопроводительное"), '
+                            'button:has-text("Сопроводительное письмо"), '
+                            'a:has-text("Приложить сопроводительное"), '
+                            'a:has-text("Добавить сопроводительное")'
+                        ).first
                         if await add_letter_btn.count() > 0:
-                            await add_letter_btn.click()
+                            await add_letter_btn.scroll_into_view_if_needed()
+                            await add_letter_btn.click(force=True)
                             await asyncio.sleep(0.8)
 
-                    if await letter_input.count() > 0:
+                    # 4. Проверяем, открылось ли модальное окно выбора резюме или это плашка на странице
+                    is_modal_open = await page.locator(
+                        'div[role="dialog"], [data-qa="vacancy-response-submit-popup"]'
+                    ).count() > 0
+
+                    if await letter_input.count() > 0 and await letter_input.is_visible():
+                        await letter_input.scroll_into_view_if_needed()
                         await letter_input.fill(letter)
-                        submit_btn = page.locator('button[data-qa="vacancy-response-submit-popup"]').first
-                        if await submit_btn.count() > 0:
-                            await submit_btn.click()
+                        await letter_input.dispatch_event("input")
+                        await asyncio.sleep(0.4)
+
+                        if is_modal_open:
+                            submit_btn = page.locator(
+                                'button[data-qa="vacancy-response-submit-popup"], '
+                                'div[role="dialog"] button:has-text("Откликнуться")'
+                            ).first
+                        else:
+                            submit_btn = page.locator(
+                                'button[data-qa="vacancy-response-letter-submit"], '
+                                'button:has-text("Отправить")'
+                            ).first
+
+                        if await submit_btn.count() > 0 and await submit_btn.is_visible():
+                            await submit_btn.scroll_into_view_if_needed()
+                            await submit_btn.click(force=True)
                             await asyncio.sleep(1.5)
 
-                            # 3. Проверяем, не открылась ли анкета ПОСЛЕ нажатия кнопки отправки
                             if await self._has_employer_questionnaire(page):
                                 statuses[url] = "⚠️ Не отправлено (нужна анкета)"
                                 logs.append(f"⚠️ {idx}. {title}: после клика открылась анкета работодателя.")
@@ -531,21 +566,29 @@ class HHPlaywrightScraper:
                                 logs.append(f"✅ {idx}. {title}: отклик с письмом успешно отправлен!")
                         else:
                             statuses[url] = "⚠️ Не отправлено (нужна анкета/выбор)"
-                            logs.append(f"⚠️ {idx}. {title}: не найдена кнопка отправки (анкета или выбор резюме).")
-                    else:
-                        # Вариант, когда отклик уходит сразу, а поле письма появляется постфактум
-                        if await self._has_employer_questionnaire(page):
-                            statuses[url] = "⚠️ Не отправлено (нужна анкета)"
-                            logs.append(f"⚠️ {idx}. {title}: требуется заполнить анкету работодателя.")
+                            logs.append(f"⚠️ {idx}. {title}: письмо введено, но кнопка отправки не найдена.")
+                    elif is_modal_open:
+                        # Модальное окно открыто, но поля письма нет — подтверждаем отклик
+                        submit_btn = page.locator(
+                            'button[data-qa="vacancy-response-submit-popup"], '
+                            'div[role="dialog"] button:has-text("Откликнуться")'
+                        ).first
+                        if await submit_btn.count() > 0:
+                            await submit_btn.click(force=True)
+                            await asyncio.sleep(1.5)
+                            if await self._has_employer_questionnaire(page):
+                                statuses[url] = "⚠️ Не отправлено (нужна анкета)"
+                                logs.append(f"⚠️ {idx}. {title}: после клика открылась анкета работодателя.")
+                            else:
+                                statuses[url] = "✅ Отправлено"
+                                logs.append(f"✅ {idx}. {title}: отклик отправлен!")
                         else:
-                            post_letter = page.locator('textarea[data-qa="vacancy-response-letter-text"]').first
-                            if await post_letter.count() > 0:
-                                await post_letter.fill(letter)
-                                send_post = page.locator('button[data-qa="vacancy-response-letter-submit"]').first
-                                if await send_post.count() > 0:
-                                    await send_post.click()
-                            statuses[url] = "✅ Отправлено"
-                            logs.append(f"✅ {idx}. {title}: отклик отправлен!")
+                            statuses[url] = "⚠️ Не отправлено (нужна анкета/выбор)"
+                            logs.append(f"⚠️ {idx}. {title}: не найдена кнопка подтверждения в окне.")
+                    else:
+                        # Мгновенный отклик без поля сопроводительного
+                        statuses[url] = "✅ Отправлено"
+                        logs.append(f"✅ {idx}. {title}: отклик отправлен!")
 
                     await asyncio.sleep(random.uniform(4.0, 5.5))
 

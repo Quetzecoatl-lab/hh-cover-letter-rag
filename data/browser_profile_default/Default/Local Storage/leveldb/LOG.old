@@ -1,3 +1,18 @@
-2026/12/18-21:31:14.283 ad04 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/MANIFEST-000001
-2026/12/18-21:31:14.284 ad04 Recovering log #9
-2026/12/18-21:31:14.285 ad04 Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/000009.log 
+2026/12/30-14:30:06.870 7144 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/MANIFEST-000001
+2026/12/30-14:30:06.871 7144 Recovering log #36
+2026/12/30-14:30:06.875 7144 Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/000036.log 
+2026/12/30-14:30:14.547 3204 Level-0 table #40: started
+2026/12/30-14:30:14.553 3204 Level-0 table #40: 16702 bytes OK
+2026/12/30-14:30:14.555 3204 Delete type=0 #36
+2026/12/30-14:30:14.556 7144 Compacting 4@0 + 1@1 files
+2026/12/30-14:30:14.562 7144 Generated table #41@0: 404 keys, 19881 bytes
+2026/12/30-14:30:14.562 7144 Compacted 4@0 + 1@1 files => 19881 bytes
+2026/12/30-14:30:14.563 7144 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/12/30-14:30:14.564 7144 Delete type=2 #29
+2026/12/30-14:30:14.564 7144 Delete type=2 #31
+2026/12/30-14:30:14.564 7144 Delete type=2 #34
+2026/12/30-14:30:14.564 7144 Delete type=2 #37
+2026/12/30-14:30:14.564 7144 Delete type=2 #40
+2026/12/30-14:30:20.548 3204 Level-0 table #43: started
+2026/12/30-14:30:20.554 3204 Level-0 table #43: 17331 bytes OK
+2026/12/30-14:30:20.557 3204 Delete type=0 #39
