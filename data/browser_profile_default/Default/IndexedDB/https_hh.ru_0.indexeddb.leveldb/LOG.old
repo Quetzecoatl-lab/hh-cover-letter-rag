@@ -1,14 +1,14 @@
-2026/12/30-14:31:11.476 7630 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\IndexedDB\https_hh.ru_0.indexeddb.leveldb/MANIFEST-000001
-2026/12/30-14:31:11.476 7630 Recovering log #267
-2026/12/30-14:31:11.476 7630 Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\IndexedDB\https_hh.ru_0.indexeddb.leveldb/000267.log 
-2026/12/30-14:31:11.476 7630 Delete type=2 #266
-2026/12/30-14:31:11.498 23f0 Level-0 table #272: started
-2026/12/30-14:31:11.502 23f0 Level-0 table #272: 1402 bytes OK
-2026/12/30-14:31:11.503 23f0 Delete type=0 #267
-2026/12/30-14:31:11.504 7630 Manual compaction at level-0 from '\x00K\x00\x00\x00' @ 72057594037927935 : 1 .. '\x00L\x00\x00\x00' @ 0 : 0; will stop at '\x00K\x01\x03\x03\x00\x00\x00\x00\x00\x00\xf0?' @ 6587 : 1
-2026/12/30-14:31:11.504 7630 Compacting 1@0 + 1@1 files
-2026/12/30-14:31:11.506 7630 Generated table #273@0: 267 keys, 4333 bytes
-2026/12/30-14:31:11.506 7630 Compacted 1@0 + 1@1 files => 4333 bytes
-2026/12/30-14:31:11.508 7630 compacted to: files[ 0 1 1 0 0 0 0 ]
-2026/12/30-14:31:11.508 7630 Delete type=2 #272
-2026/12/30-14:31:11.509 7630 Manual compaction at level-0 from '\x00K\x01\x03\x03\x00\x00\x00\x00\x00\x00\xf0?' @ 6587 : 1 .. '\x00L\x00\x00\x00' @ 0 : 0; will stop at (end)
+2026/12/30-15:59:01.818 60d4 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\IndexedDB\https_hh.ru_0.indexeddb.leveldb/MANIFEST-000001
+2026/12/30-15:59:01.818 60d4 Recovering log #275
+2026/12/30-15:59:01.818 60d4 Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\IndexedDB\https_hh.ru_0.indexeddb.leveldb/000275.log 
+2026/12/30-15:59:01.818 60d4 Delete type=2 #273
+2026/12/30-15:59:01.835 83b4 Level-0 table #280: started
+2026/12/30-15:59:01.863 83b4 Level-0 table #280: 1421 bytes OK
+2026/12/30-15:59:01.864 83b4 Delete type=0 #275
+2026/12/30-15:59:01.865 83b4 Manual compaction at level-0 from '\x00M\x00\x00\x00' @ 72057594037927935 : 1 .. '\x00N\x00\x00\x00' @ 0 : 0; will stop at '\x00M\x01\x03\x03\x00\x00\x00\x00\x00\x00\xf0?' @ 6767 : 1
+2026/12/30-15:59:01.865 83b4 Compacting 1@0 + 1@1 files
+2026/12/30-15:59:01.878 83b4 Generated table #281@0: 269 keys, 4377 bytes
+2026/12/30-15:59:01.878 83b4 Compacted 1@0 + 1@1 files => 4377 bytes
+2026/12/30-15:59:01.880 83b4 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/12/30-15:59:01.880 83b4 Delete type=2 #280
+2026/12/30-15:59:01.880 83b4 Manual compaction at level-0 from '\x00M\x01\x03\x03\x00\x00\x00\x00\x00\x00\xf0?' @ 6767 : 1 .. '\x00N\x00\x00\x00' @ 0 : 0; will stop at (end)

@@ -64,7 +64,8 @@ def load_saved_rows() -> tuple[list, set, dict[str, str]]:
                 item = json.loads(line)
                 status = item.get("status", "⏳ Ожидает отклика")
                 score = item.get("relevance_score", 0.0)
-                rows.append([True, status, score, item["title"], item["company"], item["url"], item["letter"]])
+                should_apply = not str(status).startswith("✅")
+                rows.append([should_apply, status, score, item["title"], item["company"], item["url"], item["letter"]])
                 seen.add(item["url"])
                 if item.get("lark_record_id"):
                     lark_ids[item["url"]] = item["lark_record_id"]
@@ -145,8 +146,10 @@ def generate_letters(
                     pages_per_query=pages_needed,
                     max_vacancies=int(limit),
                     status_callback=lambda m: parse_state.update({"msg": m}),
+                    skip_urls=processed_urls,
                 )
             )
+
         except Exception as e:
             parse_state["error"] = str(e)
         finally:

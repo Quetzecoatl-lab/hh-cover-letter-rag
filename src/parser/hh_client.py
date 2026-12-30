@@ -64,8 +64,12 @@ class HHPlaywrightScraper:
         await context.route("**/*", _route_handler)
 
     async def _has_captcha(self, page: Page) -> bool:
-        """Проверяет, показала ли страница капчу HH или Yandex SmartCaptcha."""
+        """Проверяет, является ли открытая страница капчей HH или Yandex SmartCaptcha."""
         try:
+            current_url = (page.url or "").lower()
+            if any(k in current_url for k in ("captcha", "showcaptcha", "smartcaptcha", "blocked_access")):
+                return True
+
             return await page.evaluate(
                 """() => {
                     const selectors = [
@@ -73,8 +77,10 @@ class HHPlaywrightScraper:
                         '.hh-captcha',
                         '.smart-captcha',
                         'iframe[src*="smartcaptcha"]',
+                        'iframe[src*="captcha"]',
                         'input[name="captcha"]',
-                        '[data-qa="captcha"]'
+                        '[data-qa="captcha"]',
+                        '#captcha-container'
                     ];
                     if (selectors.some(sel => document.querySelector(sel))) {
                         return true;
@@ -82,8 +88,56 @@ class HHPlaywrightScraper:
                     const text = (document.body?.innerText || '').toLowerCase();
                     return (
                         text.includes('подтвердите, что вы не робот') ||
+                        text.includes('я не робот') ||
                         text.includes('символы с картинки') ||
-                        text.includes('подозрительная активность')
+                        text.includes('подозрительная активность') ||
+                        text.includes('нажмите в таком порядке')
+                    );
+                }"""
+            )
+        except Exception:
+            return False
+
+    async def _has_captcha(self, page: Page) -> bool:
+        """Проверяет, является ли открытая страница или её фрейм капчей HH / Yandex."""
+        try:
+            current_url = (page.url or "").lower()
+            if any(k in current_url for k in ("captcha", "showcaptcha", "smartcaptcha", "blocked_access")):
+                return True
+
+            title = (await page.title() or "").lower()
+            if any(k in title for k in ("капча", "captcha", "проверка", "робот")):
+                return True
+
+            for frame in page.frames:
+                f_url = (frame.url or "").lower()
+                if any(k in f_url for k in ("captcha", "smartcaptcha", "challenge")):
+                    return True
+
+            return await page.evaluate(
+                """() => {
+                    const selectors = [
+                        'form[action*="captcha"]',
+                        '.hh-captcha',
+                        '.smart-captcha',
+                        'iframe[src*="smartcaptcha"]',
+                        'iframe[src*="captcha"]',
+                        'input[name="captcha"]',
+                        '[data-qa*="captcha"]',
+                        '#captcha-container',
+                        'img[src*="captcha"]'
+                    ];
+                    if (selectors.some(sel => document.querySelector(sel))) {
+                        return true;
+                    }
+                    const text = (document.body?.innerText || '').toLowerCase();
+                    return (
+                        text.includes('подтвердите, что вы не робот') ||
+                        text.includes('я не робот') ||
+                        text.includes('символы с картинки') ||
+                        text.includes('введите текст с картинки') ||
+                        text.includes('подозрительная активность') ||
+                        text.includes('нажмите в таком порядке')
                     );
                 }"""
             )
@@ -91,7 +145,7 @@ class HHPlaywrightScraper:
             return False
 
     async def _wait_if_captcha(self, page: Page, status_callback=None) -> bool:
-        """Ставит все потоки на паузу, выводит вкладку с капчей вперёд и ждёт решения."""
+        """Ставит все потоки на паузу, выводит вкладку с капчей вперёд и ждёт полного решения."""
         if not await self._has_captcha(page):
             return False
 
@@ -110,13 +164,17 @@ class HHPlaywrightScraper:
             if status_callback:
                 status_callback(msg)
 
-            while await self._has_captcha(page):
-                await asyncio.sleep(1.0)
+            while True:
+                while await self._has_captcha(page):
+                    await asyncio.sleep(1.0)
+                # Ждём 2.5 сек после исчезновения галочки: вдруг открылся второй экран с картинками
+                await asyncio.sleep(2.5)
+                if not await self._has_captcha(page):
+                    break
 
-            await asyncio.sleep(1.5)
             self._no_captcha_event.set()
 
-            ok_msg = "✅ Капча пройдена, перезагружаю вкладки..."
+            ok_msg = "✅ Капча пройдена, продолжаю работу..."
             print(f"{ok_msg}\n")
             if status_callback:
                 status_callback(ok_msg)
@@ -177,7 +235,7 @@ class HHPlaywrightScraper:
 
         for p in range(pages):
             if status_callback:
-                status_callback(f"🔎 «{query}»: страница {p + 1}/{pages} (найдено: {len(collected_urls)})")
+                status_callback(f"🔎 «{query}»: страница {p + 1}/{pages} (найдено ссылок: {len(collected_urls)})")
 
             search_url = f"{self.BASE_DOMAIN}/search/vacancy?text={encoded_query}&page={p}"
             page_urls: List[str] = []
@@ -257,19 +315,19 @@ class HHPlaywrightScraper:
                     await self._no_captcha_event.wait()
                     try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                        await asyncio.sleep(1.0)
                         if await self._wait_if_captcha(page, status_callback):
                             continue
                         await page.wait_for_selector('[data-qa="vacancy-title"], h1', timeout=7000)
                         break
                     except Exception:
+                        await asyncio.sleep(1.5)
                         if await self._wait_if_captcha(page, status_callback) or not self._no_captcha_event.is_set():
                             await self._no_captcha_event.wait()
                             continue
                         if attempt == 3:
                             return None
                         await asyncio.sleep(0.5)
-                else:
-                    return None
 
                 if await self.is_already_applied(page):
                     print(f"⏭️ Пропуск (уже есть отклик): {url}")
@@ -354,8 +412,10 @@ class HHPlaywrightScraper:
         pages_per_query: int = 5,
         max_vacancies: int = 100,
         status_callback=None,
+        skip_urls: set[str] | None = None,
     ) -> List[Dict[str, Any]]:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        skip_urls = skip_urls or set()
 
         async with async_playwright() as p:
             context = await p.chromium.launch_persistent_context(
@@ -376,7 +436,7 @@ class HHPlaywrightScraper:
 
             multiplier = 2.5 if self.rag is not None else 1.4
             target_url_pool = int(max_vacancies * multiplier) + 15
-            effective_pages = max(pages_per_query, (target_url_pool // 20) + 1)
+            effective_pages = max(pages_per_query, ((target_url_pool + len(skip_urls)) // 20) + 1)
 
             url_to_query: Dict[str, str] = {}
             for query in queries:
@@ -386,9 +446,9 @@ class HHPlaywrightScraper:
                     page, query, pages=effective_pages, status_callback=status_callback
                 )
                 for u in urls:
-                    if u not in url_to_query:
+                    if u not in url_to_query and u not in skip_urls:
                         url_to_query[u] = query
-                print(f"По ключу '{query}' найдено вакансий: {len(urls)}")
+                print(f"По ключу '{query}' найдено новых ссылок: {len(url_to_query)}")
                 if len(url_to_query) >= target_url_pool:
                     break
 
@@ -449,10 +509,7 @@ class HHPlaywrightScraper:
         self, applications: List[Dict[str, str]], status_callback=None
     ) -> tuple[List[str], Dict[str, str]]:
         """
-        Отправляет отклики и проверяет наличие анкеты работодателя.
-        Поддерживает оба сценария HH.ru:
-        1) Модальное окно выбора резюме -> «Добавить сопроводительное» -> «Откликнуться»
-        2) Мгновенный отклик -> блок «Резюме доставлено» на странице -> «Приложить сопроводительное» -> «Отправить»
+        Отправляет отклики, проверяет капчу на каждом шаге и отслеживает наличие анкеты работодателя.
         """
         logs: List[str] = []
         statuses: Dict[str, str] = {}
@@ -500,6 +557,7 @@ class HHPlaywrightScraper:
 
                     await apply_btn.click()
                     await asyncio.sleep(1.5)
+                    await self._wait_if_captcha(page, status_callback)
 
                     # 1. Проверяем, не перекинуло ли сразу на анкету работодателя
                     if await self._has_employer_questionnaire(page):
@@ -507,7 +565,7 @@ class HHPlaywrightScraper:
                         logs.append(f"⚠️ {idx}. {title}: требуется заполнить анкету работодателя (пропущено).")
                         continue
 
-                    # 2. Ищем поле ввода письма (вдруг уже открыто в модалке или на странице)
+                    # 2. Ищем поле ввода письма
                     letter_input = page.locator(
                         'textarea[data-qa="vacancy-response-popup-form-letter-input"], '
                         'textarea[data-qa="vacancy-response-letter-text"], '
@@ -530,33 +588,30 @@ class HHPlaywrightScraper:
                             await add_letter_btn.scroll_into_view_if_needed()
                             await add_letter_btn.click(force=True)
                             await asyncio.sleep(0.8)
+                            await self._wait_if_captcha(page, status_callback)
 
-                    # 4. Проверяем, открылось ли модальное окно выбора резюме или это плашка на странице
-                    is_modal_open = await page.locator(
-                        'div[role="dialog"], [data-qa="vacancy-response-submit-popup"]'
-                    ).count() > 0
-
+                    # 4. Заполняем открывшееся поле письма и нажимаем «Отправить» или «Откликнуться»
                     if await letter_input.count() > 0 and await letter_input.is_visible():
                         await letter_input.scroll_into_view_if_needed()
+                        await letter_input.click()
                         await letter_input.fill(letter)
                         await letter_input.dispatch_event("input")
-                        await asyncio.sleep(0.4)
+                        await letter_input.dispatch_event("change")
+                        await asyncio.sleep(0.5)
 
-                        if is_modal_open:
-                            submit_btn = page.locator(
-                                'button[data-qa="vacancy-response-submit-popup"], '
-                                'div[role="dialog"] button:has-text("Откликнуться")'
-                            ).first
-                        else:
-                            submit_btn = page.locator(
-                                'button[data-qa="vacancy-response-letter-submit"], '
-                                'button:has-text("Отправить")'
-                            ).first
+                        submit_btn = page.locator(
+                            'button[data-qa="vacancy-response-letter-submit"]:visible, '
+                            'button[data-qa="vacancy-response-submit-popup"]:visible, '
+                            'div[role="dialog"] button:has-text("Отправить"):visible, '
+                            'div[role="dialog"] button:has-text("Откликнуться"):visible, '
+                            'button:has-text("Отправить"):visible'
+                        ).last
 
                         if await submit_btn.count() > 0 and await submit_btn.is_visible():
                             await submit_btn.scroll_into_view_if_needed()
                             await submit_btn.click(force=True)
                             await asyncio.sleep(1.5)
+                            await self._wait_if_captcha(page, status_callback)
 
                             if await self._has_employer_questionnaire(page):
                                 statuses[url] = "⚠️ Не отправлено (нужна анкета)"
@@ -565,17 +620,17 @@ class HHPlaywrightScraper:
                                 statuses[url] = "✅ Отправлено"
                                 logs.append(f"✅ {idx}. {title}: отклик с письмом успешно отправлен!")
                         else:
-                            statuses[url] = "⚠️ Не отправлено (нужна анкета/выбор)"
-                            logs.append(f"⚠️ {idx}. {title}: письмо введено, но кнопка отправки не найдена.")
-                    elif is_modal_open:
-                        # Модальное окно открыто, но поля письма нет — подтверждаем отклик
-                        submit_btn = page.locator(
-                            'button[data-qa="vacancy-response-submit-popup"], '
-                            'div[role="dialog"] button:has-text("Откликнуться")'
-                        ).first
-                        if await submit_btn.count() > 0:
-                            await submit_btn.click(force=True)
+                            statuses[url] = "⚠️ Не отправлено (кнопка не найдена)"
+                            logs.append(f"⚠️ {idx}. {title}: письмо введено, но кнопка «Отправить» не найдена.")
+                    else:
+                        modal_submit = page.locator(
+                            'button[data-qa="vacancy-response-submit-popup"]:visible, '
+                            'div[role="dialog"] button:has-text("Откликнуться"):visible'
+                        ).last
+                        if await modal_submit.count() > 0:
+                            await modal_submit.click(force=True)
                             await asyncio.sleep(1.5)
+                            await self._wait_if_captcha(page, status_callback)
                             if await self._has_employer_questionnaire(page):
                                 statuses[url] = "⚠️ Не отправлено (нужна анкета)"
                                 logs.append(f"⚠️ {idx}. {title}: после клика открылась анкета работодателя.")
@@ -583,12 +638,8 @@ class HHPlaywrightScraper:
                                 statuses[url] = "✅ Отправлено"
                                 logs.append(f"✅ {idx}. {title}: отклик отправлен!")
                         else:
-                            statuses[url] = "⚠️ Не отправлено (нужна анкета/выбор)"
-                            logs.append(f"⚠️ {idx}. {title}: не найдена кнопка подтверждения в окне.")
-                    else:
-                        # Мгновенный отклик без поля сопроводительного
-                        statuses[url] = "✅ Отправлено"
-                        logs.append(f"✅ {idx}. {title}: отклик отправлен!")
+                            statuses[url] = "✅ Отправлено"
+                            logs.append(f"✅ {idx}. {title}: отклик отправлен!")
 
                     await asyncio.sleep(random.uniform(4.0, 5.5))
 

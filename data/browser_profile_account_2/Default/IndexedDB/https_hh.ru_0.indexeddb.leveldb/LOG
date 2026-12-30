@@ -1,0 +1,14 @@
+2026/12/30-16:38:06.003 1cbc Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_account_2\Default\IndexedDB\https_hh.ru_0.indexeddb.leveldb/MANIFEST-000001
+2026/12/30-16:38:06.003 1cbc Recovering log #425
+2026/12/30-16:38:06.003 1cbc Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_account_2\Default\IndexedDB\https_hh.ru_0.indexeddb.leveldb/000425.log 
+2026/12/30-16:38:06.003 1cbc Delete type=2 #423
+2026/12/30-16:38:06.038 5c84 Level-0 table #430: started
+2026/12/30-16:38:06.042 5c84 Level-0 table #430: 1398 bytes OK
+2026/12/30-16:38:06.044 5c84 Delete type=0 #425
+2026/12/30-16:38:06.045 1cbc Manual compaction at level-0 from '\x00z\x00\x00\x00' @ 72057594037927935 : 1 .. '\x00{\x00\x00\x00' @ 0 : 0; will stop at '\x00z\x01\x03\x03\x00\x00\x00\x00\x00\x00\xf0?' @ 10609 : 1
+2026/12/30-16:38:06.045 1cbc Compacting 1@0 + 1@1 files
+2026/12/30-16:38:06.048 1cbc Generated table #431@0: 466 keys, 6726 bytes
+2026/12/30-16:38:06.048 1cbc Compacted 1@0 + 1@1 files => 6726 bytes
+2026/12/30-16:38:06.049 1cbc compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/12/30-16:38:06.049 1cbc Delete type=2 #430
+2026/12/30-16:38:06.050 1cbc Manual compaction at level-0 from '\x00z\x01\x03\x03\x00\x00\x00\x00\x00\x00\xf0?' @ 10609 : 1 .. '\x00{\x00\x00\x00' @ 0 : 0; will stop at (end)

@@ -1,10 +1,22 @@
-2026/12/30-14:31:05.872 1a74 Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/MANIFEST-000001
-2026/12/30-14:31:05.874 1a74 Recovering log #42
-2026/12/30-14:31:05.874 1a74 Level-0 table #45: started
-2026/12/30-14:31:05.880 1a74 Level-0 table #45: 10237 bytes OK
-2026/12/30-14:31:05.887 1a74 Delete type=0 #42
-2026/12/30-14:31:27.642 8ad0 Level-0 table #48: started
-2026/12/30-14:31:27.649 8ad0 Level-0 table #48: 12171 bytes OK
-2026/12/30-14:31:27.652 8ad0 Delete type=0 #46
-2026/12/30-14:31:27.689 1a74 Level-0 table #50: started
-2026/12/30-14:31:27.700 1a74 Level-0 table #50: 12593 bytes OK
+2026/12/30-15:58:56.908 72ec Reusing MANIFEST C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/MANIFEST-000001
+2026/12/30-15:58:56.910 72ec Recovering log #47
+2026/12/30-15:58:56.911 72ec Level-0 table #50: started
+2026/12/30-15:58:56.917 72ec Level-0 table #50: 12593 bytes OK
+2026/12/30-15:58:56.919 72ec Recovering log #49
+2026/12/30-15:58:56.922 72ec Reusing old log C:\Users\Vladislav Komissarov\OneDrive\Рабочий стол\Pet\hh-cover-letter-rag\data\browser_profile_default\Default\Local Storage\leveldb/000049.log 
+2026/12/30-15:58:56.925 72ec Delete type=0 #47
+2026/12/30-15:58:56.926 7ff0 Compacting 4@0 + 1@1 files
+2026/12/30-15:58:57.081 7ff0 Generated table #51@0: 427 keys, 23274 bytes
+2026/12/30-15:58:57.081 7ff0 Compacted 4@0 + 1@1 files => 23274 bytes
+2026/12/30-15:58:57.083 7ff0 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/12/30-15:58:57.158 7ff0 Delete type=2 #41
+2026/12/30-15:58:57.158 7ff0 Delete type=2 #43
+2026/12/30-15:58:57.158 7ff0 Delete type=2 #45
+2026/12/30-15:58:57.158 7ff0 Delete type=2 #48
+2026/12/30-15:58:57.158 7ff0 Delete type=2 #50
+2026/12/30-15:59:04.028 7eb0 Level-0 table #53: started
+2026/12/30-15:59:04.088 7eb0 Level-0 table #53: 13282 bytes OK
+2026/12/30-15:59:04.091 7eb0 Delete type=0 #49
+2026/12/30-15:59:07.644 7eb0 Level-0 table #55: started
+2026/12/30-15:59:07.665 7eb0 Level-0 table #55: 11489 bytes OK
+2026/12/30-15:59:07.667 7eb0 Delete type=0 #52
