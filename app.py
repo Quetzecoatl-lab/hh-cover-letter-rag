@@ -20,7 +20,6 @@ generator_cache = None
 
 
 def fmt_time(sec: float) -> str:
-    """Форматирует секунды в читаемый вид (например: 01:14.2 или 23.5 сек)."""
     m, s = divmod(sec, 60)
     if m >= 1:
         return f"{int(m)} мин {s:04.1f} сек"
@@ -35,11 +34,10 @@ def render_timers_md(
     gen_done: bool = False,
     gen_msg: str = "Ожидание завершения парсинга...",
 ) -> str:
-    """Формирует красивую панель с двумя таймерами и текущими статусами."""
     if parse_elapsed is None:
-        p_line = f"⏸ **Этап 1. Парсинг HH.ru:** `{parse_msg}`"
+        p_line = f"⏸ **Этап 1. Парсинг и RAG-фильтр HH.ru:** `{parse_msg}`"
     elif not parse_done:
-        p_line = f"⏱ **Этап 1. Парсинг HH.ru:** `{fmt_time(parse_elapsed)}` — {parse_msg}"
+        p_line = f"⏱ **Этап 1. Парсинг и RAG-фильтр HH.ru:** `{fmt_time(parse_elapsed)}` — {parse_msg}"
     else:
         p_line = f"✅ **Этап 1. Парсинг HH.ru завершён за `{fmt_time(parse_elapsed)}`** ({parse_msg})"
 
@@ -58,26 +56,39 @@ def render_timers_md(
 
 
 def load_saved_rows() -> tuple[list, set]:
-    """Загружает ранее сохраненные письма с диска."""
     rows, seen = [], set()
     if CHECKPOINT_FILE.exists():
         for line in CHECKPOINT_FILE.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 item = json.loads(line)
-                rows.append([True, item["title"], item["company"], item["url"], item["letter"]])
+                score = item.get("relevance_score", 0.0)
+                rows.append([True, score, item["title"], item["company"], item["url"], item["letter"]])
                 seen.add(item["url"])
     return rows, seen
 
 
 def save_checkpoint(row: list):
-    """Мгновенно дописывает одно готовое письмо на диск."""
     CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    record = {"title": row[1], "company": row[2], "url": row[3], "letter": row[4]}
+    record = {
+        "relevance_score": row[1],
+        "title": row[2],
+        "company": row[3],
+        "url": row[4],
+        "letter": row[5],
+    }
     with open(CHECKPOINT_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_mode: bool):
+def generate_letters(
+    pdf_file,
+    query: str,
+    account_name: str,
+    limit: int,
+    min_score: float,
+    sync_lark: bool,
+    resume_mode: bool,
+):
     global generator_cache
     if pdf_file is None:
         yield [], "⚠️ Загрузите PDF-файл резюме."
@@ -105,9 +116,6 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_m
     else:
         generator_cache.rag.load_pdf_resume(TEMP_RESUME)
 
-    # =========================================================================
-    # ЭТАП 1: ЖИВОЙ ТАЙМЕР ПАРСИНГА HH.RU
-    # =========================================================================
     parse_state = {
         "msg": "Открываю браузер и проверяю авторизацию...",
         "vacancies": [],
@@ -115,19 +123,22 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_m
         "error": None,
     }
 
-    def _update_parse_msg(text: str):
-        parse_state["msg"] = text
-
     def _parse_worker():
         try:
-            scraper = HHPlaywrightScraper(concurrency=5, block_resources=True)
+            scraper = HHPlaywrightScraper(
+                concurrency=3,
+                block_resources=True,
+                profile_name=account_name or "default",
+                rag=generator_cache.rag,
+                min_score=float(min_score),
+            )
             pages_needed = max(1, (int(limit) // 20) + 1)
             parse_state["vacancies"] = asyncio.run(
                 scraper.run(
                     queries=[query.strip()],
                     pages_per_query=pages_needed,
                     max_vacancies=int(limit),
-                    status_callback=_update_parse_msg,
+                    status_callback=lambda m: parse_state.update({"msg": m}),
                 )
             )
         except Exception as e:
@@ -156,20 +167,17 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_m
         return
 
     vacancies = parse_state["vacancies"]
-    parse_summary = f"собрано свежих вакансий: {len(vacancies)}"
+    parse_summary = f"отобрано релевантных вакансий (score ≥ {min_score:.2f}): {len(vacancies)}"
 
     if not vacancies:
         yield table_rows, render_timers_md(
             parse_elapsed=parse_total,
             parse_done=True,
-            parse_msg="новых вакансий без отклика не найдено",
-            gen_msg="Пропущено (нет новых вакансий)",
+            parse_msg=f"вакансий с релевантностью ≥ {min_score:.2f} не найдено (попробуйте снизить порог)",
+            gen_msg="Пропущено (нет подходящих вакансий)",
         )
         return
 
-    # =========================================================================
-    # ЭТАП 2: ЖИВОЙ ТАЙМЕР ГЕНЕРАЦИИ ПИСЕМ И ОТПРАВКИ В LARK
-    # =========================================================================
     unprocessed = [v for v in vacancies if v["url"] not in processed_urls]
     BATCH_SIZE = 3
 
@@ -197,7 +205,8 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_m
 
                 letters = generator_cache.process_vacancies_batch(batch, sync_to_lark=sync_lark)
                 for vac, letter in zip(batch, letters):
-                    row = [True, vac["title"], vac["company"], vac["url"], letter]
+                    score = round(vac.get("relevance_score") or 0.0, 3)
+                    row = [True, score, vac["title"], vac["company"], vac["url"], letter]
                     save_checkpoint(row)
                     table_rows.append(row)
                     processed_urls.add(vac["url"])
@@ -215,7 +224,6 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_m
 
     while not gen_state["done"]:
         elapsed_2 = time.perf_counter() - t2_start
-        # Обновляем таблицу, как только готова очередная пачка писем
         current_rows = list(table_rows) if gen_state["updated"] else gr.update()
         gen_state["updated"] = False
 
@@ -254,15 +262,15 @@ def generate_letters(pdf_file, query: str, limit: int, sync_lark: bool, resume_m
     )
 
 
-def send_all_applications(table_data):
+def send_all_applications(table_data, account_name: str):
     if table_data is None or len(table_data) == 0:
         yield "⚠️ Сначала сгенерируйте список писем."
         return
 
     rows = table_data.values.tolist() if hasattr(table_data, "values") else table_data
     to_apply = [
-        {"title": f"{r[1]} ({r[2]})", "url": r[3], "letter": str(r[4])}
-        for r in rows if r[0] and r[3] and r[4]
+        {"title": f"{r[2]} ({r[3]})", "url": r[4], "letter": str(r[5])}
+        for r in rows if r[0] and r[4] and r[5]
     ]
     if not to_apply:
         yield "⚠️ Не выбрано ни одной вакансии."
@@ -275,7 +283,7 @@ def send_all_applications(table_data):
     }
 
     def _apply_worker():
-        scraper = HHPlaywrightScraper()
+        scraper = HHPlaywrightScraper(profile_name=account_name or "default")
         apply_state["logs"] = asyncio.run(
             scraper.apply_to_vacancies(to_apply, status_callback=lambda m: apply_state.update({"msg": m}))
         )
@@ -301,15 +309,29 @@ with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as 
         with gr.Column(scale=1):
             pdf_input = gr.File(label="1. Резюме (.pdf)", file_types=[".pdf"])
             query_input = gr.Textbox(label="2. Запрос на HH.ru", value="")
-            limit_slider = gr.Slider(minimum=1, maximum=200, value=20, step=1, label="Лимит вакансий")
+            account_dropdown = gr.Dropdown(
+                choices=["default", "account_2"],
+                value="default",
+                label="3. Аккаунт HH.ru (профиль браузера)",
+                allow_custom_value=True,
+            )
+            limit_slider = gr.Slider(minimum=1, maximum=200, value=20, step=1, label="Лимит целевых вакансий")
+            min_score_slider = gr.Slider(
+                minimum=0.70,
+                maximum=0.90,
+                value=0.78,
+                step=0.01,
+                label="Порог релевантности RAG (Cosine Score)",
+                info="Ниже 0.77 отсеиваются непрофильные роли (РОП, продажи и т.д.)",
+            )
             lark_checkbox = gr.Checkbox(label="Дублировать в Lark Base", value=True)
             resume_checkbox = gr.Checkbox(label="Продолжить с прошлого чекпоинта", value=True)
             gen_btn = gr.Button("Шаг 1: Собрать и написать письма", variant="primary")
         with gr.Column(scale=2):
             status_box = gr.Markdown("Загрузите резюме и нажмите **Шаг 1**.")
             apps_table = gr.Dataframe(
-                headers=["Отклик", "Вакансия", "Компания", "URL", "Сопроводительное письмо"],
-                datatype=["bool", "str", "str", "str", "str"],
+                headers=["Отклик", "Скор", "Вакансия", "Компания", "URL", "Сопроводительное письмо"],
+                datatype=["bool", "number", "str", "str", "str", "str"],
                 interactive=True,
                 wrap=True,
             )
@@ -318,10 +340,14 @@ with gr.Blocks(title="AI Генератор и авто-отклик HH.ru") as 
 
     gen_btn.click(
         fn=generate_letters,
-        inputs=[pdf_input, query_input, limit_slider, lark_checkbox, resume_checkbox],
+        inputs=[pdf_input, query_input, account_dropdown, limit_slider, min_score_slider, lark_checkbox, resume_checkbox],
         outputs=[apps_table, status_box],
     )
-    apply_btn.click(fn=send_all_applications, inputs=[apps_table], outputs=apply_logs)
+    apply_btn.click(
+        fn=send_all_applications,
+        inputs=[apps_table, account_dropdown],
+        outputs=apply_logs,
+    )
 
 if __name__ == "__main__":
     demo.launch(inbrowser=True)

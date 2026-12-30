@@ -52,9 +52,39 @@ class ResumeRAG:
         clean_chunks = [doc.page_content.replace("passage: ", "", 1).strip() for doc in results]
         return clean_chunks
 
+    def evaluate_vacancy(
+        self,
+        title: str,
+        description: str,
+        skills: list[str] | None = None,
+        top_k: int = 3,
+    ) -> tuple[float, List[str]]:
+        """Оценивает релевантность вакансии резюме (возвращает max_score и список топ-K чанков)."""
+        if not self.vector_store:
+            raise ValueError("Сначала загрузите резюме через load_pdf_resume()!")
+
+        skills_str = ", ".join(skills) if skills else ""
+        query_text = f"query: {title}. Навыки: {skills_str}. {description[:1500]}"
+
+        # В LangChain FAISS при normalize_embeddings=True возвращается L2-расстояние (d^2 = 2 - 2*cos_sim)
+        results_with_scores = self.vector_store.similarity_search_with_score(query_text, k=top_k)
+        if not results_with_scores:
+            return 0.0, []
+
+        clean_chunks: List[str] = []
+        cos_scores: List[float] = []
+
+        for doc, l2_dist in results_with_scores:
+            # Переводим квадрат L2-расстояния обратно в косинусное сходство [-1, 1]
+            cos_sim = 1.0 - (float(l2_dist) / 2.0)
+            cos_scores.append(cos_sim)
+            clean_chunks.append(doc.page_content.replace("passage: ", "", 1).strip())
+
+        max_score = max(cos_scores)
+        return round(max_score, 4), clean_chunks
+
 
 if __name__ == "__main__":
-    # Тестируем работу RAG на пробном PDF-резюме
     sample_pdf = Path("data/resume/test_resume.pdf")
     if not sample_pdf.exists():
         print(f"Положите тестовый PDF-файл резюме по пути: {sample_pdf.resolve()}")
@@ -63,7 +93,6 @@ if __name__ == "__main__":
         num_chunks = rag.load_pdf_resume(sample_pdf)
         print(f"Резюме успешно проиндексировано! Разбито на {num_chunks} смысловых фрагментов.\n")
 
-        # Проверим на двух разных вакансиях: 1) чисто SQL/Backend и 2) LLM/RAG
         test_vacancies = [
             "Ищем Python Backend разработчика для оптимизации тяжелых SQL-запросов в PostgreSQL и рефакторинга корпоративных систем.",
             "Требуется AI/ML инженер для построения RAG-пайплайнов на LangChain, векторных баз Qdrant и дообучения Qwen методом QLoRA.",
@@ -71,21 +100,7 @@ if __name__ == "__main__":
 
         for vac in test_vacancies:
             print(f"=== Вакансия: {vac} ===")
-            matches = rag.retrieve_relevant_experience(vac, top_k=2)
+            score, matches = rag.evaluate_vacancy(title="", description=vac, top_k=2)
+            print(f"Max Cosine Score: {score}")
             for idx, m in enumerate(matches, 1):
                 print(f"[{idx}] {m}\n")
-if __name__ == "__main__":
-    sample_pdf = Path("data/resume/test_resume.pdf")
-    rag = ResumeRAG()
-    num_chunks = rag.load_pdf_resume(sample_pdf)
-    print(f"Резюме проиндексировано! Нарезано фрагментов: {num_chunks}\n")
-
-    test_vacancies = [
-        "Python Backend разработчик для оптимизации тяжелых SQL-запросов и рефакторинга.",
-        "AI/ML инженер для построения RAG-пайплайнов на LangChain и дообучения Qwen методом QLoRA.",
-    ]
-
-    for vac in test_vacancies:
-        print(f"=== Вакансия: {vac} ===")
-        for idx, match in enumerate(rag.retrieve_relevant_experience(vac, top_k=2), 1):
-            print(f"[{idx}] {match}\n")

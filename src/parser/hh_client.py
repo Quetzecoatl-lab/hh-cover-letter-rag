@@ -23,14 +23,20 @@ class VacancySchema(BaseModel):
 
 class HHPlaywrightScraper:
     BASE_DOMAIN = "https://hh.ru"
-
-    def __init__(self, concurrency: int = 3, block_resources: bool = True):
+    
+    def __init__(self, concurrency: int = 3, block_resources: bool = True, profile_name: str = "default", user_data_dir: str = ".hh_browser_profile", headless: bool = False, max_concurrency: int = 3, rag=None, min_score: float = 0.78,):
         self.concurrency = concurrency
         self.block_resources = block_resources
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", profile_name.strip() or "default")
+        self.profile_dir = Path(f"data/browser_profile_{safe_name}")
         self._no_captcha_event = asyncio.Event()
         self._no_captcha_event.set()
         self._captcha_lock = asyncio.Lock()
-
+        self.user_data_dir = Path(user_data_dir)
+        self.headless = headless
+        self.max_concurrency = max_concurrency
+        self.rag = rag
+        self.min_score = min_score
     async def _setup_context_routing(self, context: BrowserContext) -> None:
         """Блокирует только тяжёлое медиа и шрифты, оставляя картинки и стили для капчи."""
         if not self.block_resources:
@@ -77,7 +83,6 @@ class HHPlaywrightScraper:
             return False
 
         async with self._captcha_lock:
-            # Если другой поток только что решил капчу — возвращаем True, чтобы эта вкладка перезагрузилась
             if not await self._has_captcha(page):
                 return True
 
@@ -316,12 +321,11 @@ class HHPlaywrightScraper:
         max_vacancies: int = 100,
         status_callback=None,
     ) -> List[Dict[str, Any]]:
-        user_data_dir = Path("data/browser_profile")
-        user_data_dir.mkdir(parents=True, exist_ok=True)
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
 
         async with async_playwright() as p:
             context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(user_data_dir),
+                user_data_dir=str(self.profile_dir),
                 headless=False,
                 args=["--disable-blink-features=AutomationControlled"],
                 user_agent=(
@@ -336,7 +340,6 @@ class HHPlaywrightScraper:
 
             await self._ensure_logged_in(page, status_callback)
 
-            # Собираем ссылки с запасом (+40%), чтобы компенсировать уже откликнутые вакансии
             target_url_pool = int(max_vacancies * 1.4) + 10
             effective_pages = max(pages_per_query, (target_url_pool // 20) + 1)
 
@@ -385,11 +388,11 @@ class HHPlaywrightScraper:
     async def apply_to_vacancies(self, applications: List[Dict[str, str]], status_callback=None) -> List[str]:
         """Открывает каждую вакансию, нажимает 'Откликнуться', вставляет письмо и отправляет."""
         logs: List[str] = []
-        user_data_dir = Path("data/browser_profile")
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
 
         async with async_playwright() as p:
             context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(user_data_dir),
+                user_data_dir=str(self.profile_dir),
                 headless=False,
                 args=["--disable-blink-features=AutomationControlled"],
                 viewport={"width": 1280, "height": 900},

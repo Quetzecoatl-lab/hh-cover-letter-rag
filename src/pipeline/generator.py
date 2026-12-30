@@ -1,4 +1,3 @@
-import json
 import torch
 from pathlib import Path
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -9,8 +8,11 @@ from src.integrations.lark_client import LarkBaseClient
 BASE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
 LORA_DIR = "models/qwen-cover-letter-lora"
 SYSTEM_PROMPT = (
-    "Напиши строго на русском языке короткое сопроводительное письмо для CEO (3–4 предложения, одним абзацем, без списков, без заголовков и без плейсхолдеров вроде [Имя CEO]). "
-    "Опирайся только на реальный опыт из профиля кандидата и завершай призывом на 15-минутный звонок."
+    "Напиши строго на русском языке короткое персонализированное сопроводительное письмо (3–4 предложения, "
+    "одним абзацем, без списков, без заголовков и без плейсхолдеров вроде [Имя]). "
+    "Опирайся ИСКЛЮЧИТЕЛЬНО на реальные факты, цифры и стек из профиля кандидата — категорически запрещено "
+    "выдумывать опыт в новых отраслях или приписывать кандидату задачи из текста вакансии, которых нет в его резюме. "
+    "Заверши письмо естественным предложением обсудить задачи и релевантный опыт на коротком созвоне."
 )
 
 
@@ -39,7 +41,7 @@ class CoverLetterGenerator:
             BASE_MODEL,
             quantization_config=bnb_config,
             device_map="auto",
-            dtype=torch.bfloat16,
+            torch_dtype=torch.bfloat16,
             low_cpu_mem_usage=True,
             use_kernels=False,
         )
@@ -47,9 +49,18 @@ class CoverLetterGenerator:
         self.model.eval()
         self.lark = LarkBaseClient()
 
-    def _build_prompt(self, title: str, company: str, skills: list[str], description: str) -> str:
-        query_text = f"{title}. Навыки: {', '.join(skills)}. {description[:600]}"
-        matched_chunks = self.rag.retrieve_relevant_experience(query_text, top_k=3)
+    def _build_prompt(
+        self,
+        title: str,
+        company: str,
+        skills: list[str],
+        description: str,
+        matched_chunks: list[str] | None = None,
+    ) -> str:
+        if not matched_chunks:
+            query_text = f"{title}. Навыки: {', '.join(skills)}. {description[:600]}"
+            matched_chunks = self.rag.retrieve_relevant_experience(query_text, top_k=3)
+
         profile_context = "\n---\n".join(matched_chunks)
 
         user_prompt = (
@@ -64,10 +75,28 @@ class CoverLetterGenerator:
         ]
         return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
-    def process_vacancy(self, title: str, company: str, url: str, skills: list[str], description: str, sync_to_lark: bool = True) -> str:
+    def process_vacancy(
+        self,
+        title: str,
+        company: str,
+        url: str,
+        skills: list[str],
+        description: str,
+        sync_to_lark: bool = True,
+        matched_chunks: list[str] | None = None,
+    ) -> str:
         """Одиночная генерация (оставлена для обратной совместимости)."""
         results = self.process_vacancies_batch(
-            [{"title": title, "company": company, "url": url, "key_skills": skills, "description": description}],
+            [
+                {
+                    "title": title,
+                    "company": company,
+                    "url": url,
+                    "key_skills": skills,
+                    "description": description,
+                    "matched_chunks": matched_chunks,
+                }
+            ],
             sync_to_lark=sync_to_lark,
         )
         return results[0]
@@ -83,6 +112,7 @@ class CoverLetterGenerator:
                 v["company"],
                 v.get("key_skills", []),
                 v.get("description", ""),
+                matched_chunks=v.get("matched_chunks"),
             )
             for v in vacancies_batch
         ]
@@ -94,15 +124,30 @@ class CoverLetterGenerator:
             outputs = self.model.generate(
                 **inputs,
                 max_new_tokens=220,
-                repetition_penalty=1.1,
-                do_sample=False,
+                do_sample=True,
+                temperature=0.35,
+                top_p=0.9,
+                repetition_penalty=1.12,
                 pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
             )
 
         letters = []
         for idx, vac in enumerate(vacancies_batch):
             generated_tokens = outputs[idx][input_length:]
             letter = self.tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
+
+            # Гарантированно добавляем «Здравствуйте.» с переносом строки без дублей
+            if letter.lower().startswith("здравствуйте"):
+                letter = letter.lstrip()
+            elif letter.lower().startswith("добрый день"):
+                # Заменяем «Добрый день! / Добрый день,» на стандартное «Здравствуйте.»
+                parts = letter.split(" ", 2)
+                rest = parts[2].lstrip(" !,.\n") if len(parts) > 2 else ""
+                letter = f"Здравствуйте.\n\n{rest}" if rest else "Здравствуйте."
+            else:
+                letter = f"Здравствуйте.\n\n{letter}"
+
             letters.append(letter)
 
             if sync_to_lark:
@@ -113,5 +158,4 @@ class CoverLetterGenerator:
                     vac.get("key_skills", []),
                     letter,
                 )
-
         return letters
